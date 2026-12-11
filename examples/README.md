@@ -20,7 +20,7 @@ All run scripts follow the same shape:
      `qwen3_8b`, `qwen3_30b_a3b`, `qwen3_235b_a22b`, `qwen3_vl_8b`,
      `deepseek_v3`, `mimo_7b`, `nemotron_nano_v3`.
    - `<train-backend>`: one of `fsdp`, `fsdp2`, `megatron`,
-     `megatron_lite`, `mindspeed`, `automodel`, `veomni`, or `torchtitan`. **Must be the
+     `megatron_lite`, `mindspeed`, `automodel`, `veomni`, `torchtitan`, or `rlkernel`. **Must be the
      final suffix before `.sh`**.
 
    Nothing follows `<train-backend>`. Per-example *features* — including
@@ -38,6 +38,10 @@ All run scripts follow the same shape:
 
    This naming rule is enforced by the `check-example-naming` pre-commit
    hook (see `tests/special_sanity/check_example_naming.py`).
+
+   The external RL-Kernel DeepSeek-V4-Flash ROCm candidate uses
+   `grpo_trainer/run_deepseek_v4_flash_rlkernel.sh` with `DEVICE=rocm`.
+   See the [runtime pins and pending GPU regression](../docs/advance/rl_kernel_rocm_zero_mismatch.md).
 
 2. Every script exposes its important knobs in a user-adjustable region near
    the top. Derived defaults and device/backend-specific details belong below
