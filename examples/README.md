@@ -39,10 +39,6 @@ All run scripts follow the same shape:
    This naming rule is enforced by the `check-example-naming` pre-commit
    hook (see `tests/special_sanity/check_example_naming.py`).
 
-   The external RL-Kernel DeepSeek-V4-Flash ROCm candidate uses
-   `grpo_trainer/run_deepseek_v4_flash_rlkernel.sh` with `DEVICE=rocm`.
-   See the [runtime pins and pending GPU regression](../docs/advance/rl_kernel_rocm_zero_mismatch.md).
-
 2. Every script exposes its important knobs in a user-adjustable region near
    the top. Derived defaults and device/backend-specific details belong below
    the "no user adjustment needed below" / "derived defaults" boundary.
