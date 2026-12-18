@@ -23,7 +23,7 @@ RL-Kernel source commits on every worker and refuses to start on a mismatch.
 | Component | Version |
 | --- | --- |
 | verl | `cc35929bf8eedf5f3eb7c4ace3441dfd9f6d4c0e` |
-| RL-Kernel | `80efd9dd2fbcf967edaa8a3bb52ea7e327d1de03` (RL-Align/RL-Kernel#1248, `dsv4-rocm`) |
+| RL-Kernel | `15b25b946232466fbd94e1c5dc0b0fb035ceae8c` (`dsv4-rocm`, RL-Align/RL-Kernel#1248) |
 | vLLM | `c07d58dc82d75f7d1a947b3264b460384ec3e18d` |
 | Megatron-Core | `97b50bdd936022ef58031c35db6d10581c181be0` |
 | PyTorch | `2.13.0+rocm10.0.0` |
@@ -33,8 +33,7 @@ RL-Kernel source commits on every worker and refuses to start on a mismatch.
 git clone https://github.com/verl-project/verl.git verl-pinned
 git -C verl-pinned checkout cc35929bf8eedf5f3eb7c4ace3441dfd9f6d4c0e
 git clone https://github.com/RL-Align/RL-Kernel.git
-git -C RL-Kernel fetch origin 80efd9dd2fbcf967edaa8a3bb52ea7e327d1de03
-git -C RL-Kernel checkout 80efd9dd2fbcf967edaa8a3bb52ea7e327d1de03
+git -C RL-Kernel checkout 15b25b946232466fbd94e1c5dc0b0fb035ceae8c
 python -m pip install --no-deps -e RL-Kernel
 ```
 
@@ -71,7 +70,7 @@ export VALIDATION_DATA=/data/dapo-math-17k/test.parquet
 export NODE_IPS=10.0.0.1,10.0.0.2        # sorted; the first node holds PP stage 0
 export RAY_ADDRESS=10.0.0.1:6379
 export OUTPUT=/shared/runs/dsv4-m2f1    # shared path, must not exist
-export RL_KERNEL_COMMIT=80efd9dd2fbcf967edaa8a3bb52ea7e327d1de03
+export RL_KERNEL_COMMIT=15b25b946232466fbd94e1c5dc0b0fb035ceae8c
 
 PROFILE=M2F-1 STEPS=3 bash examples/grpo_trainer/run_deepseek_v4_flash_rlkernel.sh \
   --lr-decay-style linear --fixed-data-order
@@ -138,5 +137,6 @@ M2F-1, 28 steps on the full training set (8 warmup, 20 measured): 0 mismatched t
 step; 5,034.9 s per step, 81.0 response tokens/s rollout throughput, 55.2 s weight sync, 116.5 GiB
 peak allocated memory per GPU.
 
-These results cover the three layouts above on gfx942. Other AMD GPUs, cross-node TP/EP and
+The runs used `80efd9dd`, the pre-merge head of RL-Align/RL-Kernel#1248; its runtime code is
+identical to the pinned commit. These results cover the three layouts above on gfx942. Other AMD GPUs, cross-node TP/EP and
 longer runs have not been validated.
