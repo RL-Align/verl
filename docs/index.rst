@@ -196,6 +196,7 @@ verl is fast with:
    :caption: Blog
 
    blog/v0.7.md
+   blog/2026-12-18-rl-kernel-verl-amd-dsv4-zero-mismatch.md
 
 .. toctree::
    :maxdepth: 2
