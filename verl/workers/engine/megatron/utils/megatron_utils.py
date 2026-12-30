@@ -456,8 +456,62 @@ def _clear_te_fp8_weight_workspaces(model_chunk):
     return cleared
 
 
+def _tensor_storage_size(tensor) -> int:
+    """Return byte/element size of a tensor's underlying storage without TypedStorage warnings."""
+    if hasattr(tensor, "untyped_storage"):
+        return tensor.untyped_storage().size()
+    return tensor.storage().size()
+
+
+def is_megatron_model_offloaded(models) -> bool:
+    """Return True iff at least one managed param/buffer exists and all are currently offloaded."""
+    has_managed = False
+    for model_chunk in models:
+        if isinstance(model_chunk, DDP):
+            for buffers in (model_chunk.buffers, model_chunk.expert_parallel_buffers):
+                for buffer in buffers:
+                    has_managed = True
+                    if _tensor_storage_size(buffer.param_data) != 0:
+                        return False
+            for param in model_chunk.module.parameters():
+                if not param.requires_grad:
+                    has_managed = True
+                    if param.device.type != "cpu":
+                        return False
+        else:
+            for _, param in model_chunk.named_parameters():
+                has_managed = True
+                if param.device.type != "cpu":
+                    return False
+    return has_managed
+
+
+def is_megatron_model_cpu_backup_ready(models) -> bool:
+    """Return True iff all DDP param buffers are currently offloaded with valid cpu_data."""
+    has_ddp = False
+    for model_chunk in models:
+        if not isinstance(model_chunk, DDP):
+            return False
+        has_ddp = True
+        for buffers in (model_chunk.buffers, model_chunk.expert_parallel_buffers):
+            for buffer in buffers:
+                if buffer.param_data.storage().size() != 0:
+                    return False
+                cpu_data = getattr(buffer.param_data, "cpu_data", None)
+                if (
+                    cpu_data is None
+                    or cpu_data.shape != buffer.param_data.shape
+                    or cpu_data.dtype != buffer.param_data.dtype
+                ):
+                    return False
+        for param in model_chunk.module.parameters():
+            if not param.requires_grad and param.device.type != "cpu":
+                return False
+    return has_ddp
+
+
 @torch.no_grad()
-def offload_megatron_model_to_cpu(models):
+def offload_megatron_model_to_cpu(models, discard_only: bool = False):
     """
     In megatron, the model and optimizer storage are:
     - bf16 parameter data chunked in model parallel group
@@ -506,10 +560,14 @@ def offload_megatron_model_to_cpu(models):
                                 f"param_data dtype {buffer.param_data.dtype}; "
                                 "reallocating would reintroduce the 2x peak."
                             )
-                        # Synchronous D2H copy into the preexisting pinned
-                        # buffer; must complete before resize_(0) frees the
-                        # GPU storage.
-                        buffer.param_data.cpu_data.copy_(buffer.param_data.data, non_blocking=False)
+                        # When discard_only=True and cpu_data already holds an unmodified
+                        # snapshot (e.g. after read-only weight export), release GPU storage
+                        # directly without a redundant full-model D2H copy.
+                        if not (discard_only and existing is not None):
+                            # Synchronous D2H copy into the preexisting pinned
+                            # buffer; must complete before resize_(0) frees the
+                            # GPU storage.
+                            buffer.param_data.cpu_data.copy_(buffer.param_data.data, non_blocking=False)
                         buffer.param_data.storage().resize_(0)
 
                     assert buffer.param_data_size == buffer.param_data.cpu_data.storage().size()
@@ -526,11 +584,12 @@ def offload_megatron_model_to_cpu(models):
         else:
             # we need this for ref module
             for _, param in model_chunk.named_parameters():
-                old_data = param.data
-                param.data = param.data.to("cpu")
-                if _can_safely_resize_storage(old_data):
-                    old_data.storage().resize_(0)
-                if param.grad is not None:
+                if param.device.type != "cpu":
+                    old_data = param.data
+                    param.data = param.data.to("cpu")
+                    if _can_safely_resize_storage(old_data):
+                        old_data.storage().resize_(0)
+                if param.grad is not None and param.grad.device.type != "cpu":
                     old_grad = param.grad
                     param.grad = param.grad.to("cpu")
                     if _can_safely_resize_storage(old_grad):

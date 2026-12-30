@@ -895,66 +895,144 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     set_expandable_segments(True)
             return metrics or {}
 
+        resume_weights_task = None
+        was_offloaded_before_export = False
+        export_started = False
+        offload_completed = False
+        primary_failed = False
         set_expandable_segments(False)
-        get_torch_device().empty_cache()
-        log_gpu_memory_usage("Before resume weights", logger=logger)
+        try:
+            get_torch_device().empty_cache()
+            log_gpu_memory_usage("Before resume weights", logger=logger)
 
-        # 1. resume rollout memory (weights were released during sleep)
-        # sleep_level=1 (adapter mode) in SGLang never released weights, so do not resume them.
-        # vLLM is different: its level-1 sleep goes through CuMemAllocator.sleep(offload_tags=("weights",))
-        is_sglang = self.config.rollout.get("name", "") == "sglang"
-        if is_sglang:
-            resume_weights = self.config.rollout.free_cache_engine and getattr(self.rollout, "sleep_level", 2) != 1
-        else:
-            # vLLM: level-1 sleep still unmaps weights → must resume.
-            resume_weights = self.config.rollout.free_cache_engine
-        if resume_weights:
-            await self.rollout.resume(tags=["weights"])
-        log_gpu_memory_usage("After resume weights", logger=logger)
+            is_offloaded_fn = getattr(self.actor.engine, "is_param_offloaded", None)
+            has_residency_probe = callable(is_offloaded_fn)
+            if self.actor.engine.is_param_offload_enabled and has_residency_probe:
+                was_offloaded_before_export = bool(is_offloaded_fn())
 
-        # 2. determine if we need a base weight sync (adapter path only)
-        per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
-        )
-
-        do_lora_base_sync = (
-            not self.peft_merge and peft_config is not None and (self.lora_resync_base or not self.base_sync_done)
-        )
-
-        # 3. sync weights: For SGLang, we need base first (when needed), then adapter/merged
-        if do_lora_base_sync:
-            # The FSDP exporter rejects layered_summon for a base export; Megatron ignores the flag.
-            per_tensor_param_base, _base_peft_config = self.actor.engine.get_per_tensor_param(
-                layered_summon=self.layered_summon, base_sync_done=False
+            # 1. resume rollout memory (weights were released during sleep)
+            # sleep_level=1 (adapter mode) in SGLang never released weights, so do not resume them.
+            # vLLM is different: its level-1 sleep goes through CuMemAllocator.sleep(offload_tags=("weights",))
+            is_sglang = self.config.rollout.get("name", "") == "sglang"
+            if is_sglang:
+                resume_weights = self.config.rollout.free_cache_engine and getattr(self.rollout, "sleep_level", 2) != 1
+            else:
+                # vLLM: level-1 sleep still unmaps weights → must resume.
+                resume_weights = self.config.rollout.free_cache_engine
+            can_discard_on_offload = (
+                (not self.peft_merge)
+                and self.actor.engine.is_param_offload_enabled
+                and bool(getattr(self.actor.engine, "can_discard_param_offload", lambda: False)())
             )
+            # Overlap rollout weights wake_up with trainer H2D param reload only when
+            # param offload is disabled or the engine exposes is_param_offloaded() so
+            # failure rollback knows pre-entry residency. Engines without a residency
+            # probe run resume sequentially before export to preserve pre-entry state.
+            overlap_resume = not self.actor.engine.is_param_offload_enabled or has_residency_probe
+            if resume_weights:
+                if overlap_resume:
+                    resume_weights_task = asyncio.create_task(self.rollout.resume(tags=["weights"]))
+                    await asyncio.sleep(0)
+                else:
+                    await self.rollout.resume(tags=["weights"])
+
+            # 2. determine if we need a base weight sync (adapter path only)
+            export_started = True
+            per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
+                layered_summon=self.layered_summon, base_sync_done=True
+            )
+            if resume_weights_task is not None:
+                await resume_weights_task
+                resume_weights_task = None
+            log_gpu_memory_usage("After resume weights", logger=logger)
+
+            do_lora_base_sync = (
+                not self.peft_merge and peft_config is not None and (self.lora_resync_base or not self.base_sync_done)
+            )
+
+            # 3. sync weights: For SGLang, we need base first (when needed), then adapter/merged
+            if do_lora_base_sync:
+                # The FSDP exporter rejects layered_summon for a base export; Megatron ignores the flag.
+                per_tensor_param_base, _base_peft_config = self.actor.engine.get_per_tensor_param(
+                    layered_summon=self.layered_summon, base_sync_done=False
+                )
+                await self.rollout.update_weights(
+                    per_tensor_param_base,
+                    peft_config=_base_peft_config,
+                    base_sync_done=False,
+                    global_steps=global_steps,
+                )
+
             await self.rollout.update_weights(
-                per_tensor_param_base, peft_config=_base_peft_config, base_sync_done=False, global_steps=global_steps
+                per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
             )
 
-        await self.rollout.update_weights(
-            per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
-        )
+            log_gpu_memory_usage("After update_weights", logger=logger)
 
-        log_gpu_memory_usage("After update_weights", logger=logger)
+            # 3. offload model to cpu (skip redundant D2H when cpu_data is unmodified)
+            if self.actor.engine.is_param_offload_enabled:
+                if can_discard_on_offload:
+                    self.actor.engine.to("cpu", model=True, optimizer=False, grad=False, discard_only=True)
+                else:
+                    self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
+                offload_completed = True
+            get_torch_device().synchronize()
+            get_torch_device().empty_cache()
+            log_gpu_memory_usage("After offload model to cpu", logger=logger)
 
-        # 3. offload model to cpu
-        if self.actor.engine.is_param_offload_enabled:
-            self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
-        get_torch_device().synchronize()
-        get_torch_device().empty_cache()
-        log_gpu_memory_usage("After offload model to cpu", logger=logger)
+            # 4. resume kv_cache
+            if self.config.rollout.free_cache_engine:
+                # All trainer ranks enter this naive sync path via ONE_TO_ALL. Wait for
+                # their offload and device cleanup before a leader wakes the rollout
+                # workers; local device synchronization alone cannot prevent OOM on peers.
+                await asyncio.to_thread(torch.distributed.barrier)
+                await self.rollout.resume(tags=["kv_cache"])
+            log_gpu_memory_usage("After resume kv_cache", logger=logger)
 
-        # 4. resume kv_cache
-        if self.config.rollout.free_cache_engine:
-            # All trainer ranks enter this naive sync path via ONE_TO_ALL. Wait for
-            # their offload and device cleanup before a leader wakes the rollout
-            # workers; local device synchronization alone cannot prevent OOM on peers.
-            await asyncio.to_thread(torch.distributed.barrier)
-            await self.rollout.resume(tags=["kv_cache"])
-        log_gpu_memory_usage("After resume kv_cache", logger=logger)
-
-        self.base_sync_done = True
-        set_expandable_segments(True)
+            self.base_sync_done = True
+        except BaseException:
+            primary_failed = True
+            raise
+        finally:
+            cleanup_exc: BaseException | None = None
+            if resume_weights_task is not None:
+                try:
+                    if not resume_weights_task.done():
+                        resume_weights_task.cancel()
+                    try:
+                        await resume_weights_task
+                    except BaseException:
+                        pass
+                except BaseException as exc:
+                    if primary_failed:
+                        if logger is not None:
+                            logger.exception("Secondary error cancelling resume_weights_task during cleanup")
+                    elif cleanup_exc is None:
+                        cleanup_exc = exc
+            if was_offloaded_before_export and export_started and not offload_completed:
+                try:
+                    can_discard_fn = getattr(self.actor.engine, "can_discard_param_offload", None)
+                    can_discard_now = (not self.peft_merge) and callable(can_discard_fn) and bool(can_discard_fn())
+                    if can_discard_now:
+                        self.actor.engine.to("cpu", model=True, optimizer=False, grad=False, discard_only=True)
+                    else:
+                        self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
+                except BaseException as exc:
+                    if primary_failed:
+                        if logger is not None:
+                            logger.exception("Secondary error restoring offloaded trainer params during cleanup")
+                    elif cleanup_exc is None:
+                        cleanup_exc = exc
+            try:
+                set_expandable_segments(True)
+            except BaseException as exc:
+                if primary_failed:
+                    if logger is not None:
+                        logger.exception("Secondary error restoring expandable_segments during cleanup")
+                elif cleanup_exc is None:
+                    cleanup_exc = exc
+            if cleanup_exc is not None and not primary_failed:
+                raise cleanup_exc
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):

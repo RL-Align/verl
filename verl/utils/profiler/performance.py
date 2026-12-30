@@ -69,6 +69,8 @@ def log_gpu_memory_usage(head: str, logger: logging.Logger = None, level=logging
         level: Logging level to use. Defaults to logging.DEBUG.
         rank (int): The rank of the process to log memory for. Defaults to 0.
     """
+    if logger is not None and not logger.isEnabledFor(level):
+        return
     if (not dist.is_initialized()) or (rank is None) or (dist.get_rank() == rank):
         mem_allocated, mem_reserved, mem_used, mem_total = _get_current_mem_info()
         message = (
