@@ -345,11 +345,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
         """
         mini_batches, num_optimizer_updates = self._make_mini_batches(data)
         disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
+        keep_param_on_device = tu.pop(data, key="keep_param_on_device", default=False)
         # Older callers dispatch all their PPO epochs in one RPC.
         is_last_epoch_dispatch = tu.pop(data, key="is_last_epoch_dispatch", default=True)
 
         with (
-            self.engine.train_mode(disable_auto_offload=disable_auto_offload),
+            self.engine.train_mode(
+                disable_auto_offload=disable_auto_offload,
+                keep_param_on_device=keep_param_on_device,
+            ),
             Timer(name="train_batch", logger=None),
         ):
             update_outputs = []
@@ -459,6 +463,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         global_token_num = tu.get(data, key="global_token_num")
         compute_loss = tu.get(data, key="compute_loss", default=True)
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
+        keep_param_on_device = tu.pop(data, key="keep_param_on_device", default=False)
         no_lora_adapter = tu.pop(data, key="no_lora_adapter", default=False)
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
 
@@ -478,7 +483,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
         loss_function = self.loss_fn if compute_loss else None
 
         with (
-            self.engine.eval_mode(disable_auto_offload=disable_auto_offload),
+            self.engine.eval_mode(
+                disable_auto_offload=disable_auto_offload,
+                keep_param_on_device=keep_param_on_device,
+            ),
             Timer(name="eval_batch", logger=None) as timer,
         ):
             adapter_ctx = self.engine.disable_adapter() if no_lora_adapter else nullcontext()

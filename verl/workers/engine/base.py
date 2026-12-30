@@ -326,6 +326,10 @@ class BaseEngine:
         """
         return nullcontext()
 
+    def supports_keep_param_on_device(self) -> bool:
+        """Whether this engine supports skipping param offload between adjacent stages."""
+        return False
+
 
 class BaseEngineCtx:
     def __init__(self, engine: BaseEngine, mode, **kwargs):
@@ -340,6 +344,7 @@ class BaseEngineCtx:
         assert self.mode in ("train", "eval")
         self.disable_auto_offload = kwargs.pop("disable_auto_offload", False)
         self.zero_grad_on_exit = kwargs.pop("zero_grad_on_exit", True)
+        self.keep_param_on_device = kwargs.pop("keep_param_on_device", False)
 
     def _context_switch(self, device):
         if self.disable_auto_offload:
@@ -347,14 +352,30 @@ class BaseEngineCtx:
         if device != "cpu":
             if not self.engine.is_param_offload_enabled and not self.engine.is_optimizer_offload_enabled:
                 return
+        keep_param = self.keep_param_on_device and self.engine.supports_keep_param_on_device()
         if self.mode == "eval":
-            self.engine.to(device=device, model=self.engine.is_param_offload_enabled, optimizer=False, grad=False)
+            if device == "cpu" and keep_param:
+                return
+            to_kwargs = {}
+            if device == "cpu" and bool(getattr(self.engine, "can_discard_param_offload", lambda: False)()):
+                to_kwargs["discard_only"] = True
+            self.engine.to(
+                device=device,
+                model=self.engine.is_param_offload_enabled,
+                optimizer=False,
+                grad=False,
+                **to_kwargs,
+            )
         elif self.mode == "train":
+            to_kwargs = {}
+            if device == "cpu" and keep_param and self.engine.is_param_offload_enabled:
+                to_kwargs["offload_param"] = False
             self.engine.to(
                 device=device,
                 model=self.engine.is_param_offload_enabled,
                 optimizer=self.engine.is_optimizer_offload_enabled,
                 grad=self.engine.is_param_offload_enabled,
+                **to_kwargs,
             )
 
     def __enter__(self):

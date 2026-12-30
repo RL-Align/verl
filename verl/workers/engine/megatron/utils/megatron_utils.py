@@ -486,8 +486,8 @@ def is_megatron_model_offloaded(models) -> bool:
     return has_managed
 
 
-def is_megatron_model_cpu_backup_ready(models) -> bool:
-    """Return True iff all DDP param buffers are currently offloaded with valid cpu_data."""
+def is_megatron_model_cpu_backup_ready(models, require_offloaded: bool = True) -> bool:
+    """Return True iff all DDP param buffers have valid pinned cpu_data (and are offloaded if require_offloaded)."""
     has_ddp = False
     for model_chunk in models:
         if not isinstance(model_chunk, DDP):
@@ -495,7 +495,7 @@ def is_megatron_model_cpu_backup_ready(models) -> bool:
         has_ddp = True
         for buffers in (model_chunk.buffers, model_chunk.expert_parallel_buffers):
             for buffer in buffers:
-                if buffer.param_data.storage().size() != 0:
+                if require_offloaded and buffer.param_data.storage().size() != 0:
                     return False
                 cpu_data = getattr(buffer.param_data, "cpu_data", None)
                 if (
@@ -511,7 +511,12 @@ def is_megatron_model_cpu_backup_ready(models) -> bool:
 
 
 @torch.no_grad()
-def offload_megatron_model_to_cpu(models, discard_only: bool = False):
+def offload_megatron_model_to_cpu(
+    models,
+    discard_only: bool = False,
+    offload_param: bool = True,
+    empty_cache: bool = True,
+):
     """
     In megatron, the model and optimizer storage are:
     - bf16 parameter data chunked in model parallel group
@@ -525,7 +530,7 @@ def offload_megatron_model_to_cpu(models, discard_only: bool = False):
             for buffers in model_chunk_all_buffers:
                 for buffer in buffers:
                     # offload parameters
-                    if buffer.param_data.storage().size() > 0:
+                    if offload_param and buffer.param_data.storage().size() > 0:
                         # Reuse a single pinned cpu_data buffer per DDP buffer.
                         # The previous implementation reallocated cpu_data via
                         # `.cpu().pin_memory()` on every offload. Python evaluates
@@ -570,7 +575,8 @@ def offload_megatron_model_to_cpu(models, discard_only: bool = False):
                             buffer.param_data.cpu_data.copy_(buffer.param_data.data, non_blocking=False)
                         buffer.param_data.storage().resize_(0)
 
-                    assert buffer.param_data_size == buffer.param_data.cpu_data.storage().size()
+                    if offload_param:
+                        assert buffer.param_data_size == buffer.param_data.cpu_data.storage().size()
 
                     if buffer.grad_data.storage().size() > 0:
                         # if the grad_data size is already zero, we assume that it is already offloaded
@@ -578,9 +584,10 @@ def offload_megatron_model_to_cpu(models, discard_only: bool = False):
                         buffer.grad_data.storage().resize_(0)
             # Offload frozen parameters not in DDP buffers (e.g. base model in LoRA/PEFT)
             # DDP buffers only contain requires_grad=True params, so frozen params must be offloaded separately.
-            for param in model_chunk.module.parameters():
-                if not param.requires_grad and param.device.type != "cpu":
-                    param.data = param.data.to("cpu", non_blocking=True)
+            if offload_param:
+                for param in model_chunk.module.parameters():
+                    if not param.requires_grad and param.device.type != "cpu":
+                        param.data = param.data.to("cpu", non_blocking=True)
         else:
             # we need this for ref module
             for _, param in model_chunk.named_parameters():
@@ -601,7 +608,8 @@ def offload_megatron_model_to_cpu(models, discard_only: bool = False):
         if cleared:
             logger.debug("Cleared %d TE FP8 weight workspaces on offload", cleared)
 
-    get_torch_device().empty_cache()
+    if empty_cache:
+        get_torch_device().empty_cache()
 
 
 @torch.no_grad()
@@ -648,7 +656,6 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
                 param.data = param.data.to(device_id, non_blocking=True)
                 if param.grad is not None:
                     param.grad = param.grad.to(device_id, non_blocking=True)
-    get_torch_device().empty_cache()
 
 
 @torch.no_grad()
@@ -808,7 +815,6 @@ def load_megatron_optimizer(optimizers):
                     # "master_param" when use_precision_aware_optimizer=True.
                     if "master_param" in v:
                         v["master_param"] = v["master_param"].to(get_device_id(), non_blocking=True)
-        get_torch_device().empty_cache()
 
 
 # ---------------------------------------------------------------------------

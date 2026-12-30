@@ -712,6 +712,9 @@ class MegatronEngine(BaseEngine):
         # free cached blocks before grad-norm all_reduce to reduce OOM on tight VRAM.
         if getattr(self, "_distillation_use_topk_active", False):
             get_torch_device().empty_cache()
+        # Conservatively invalidate pinned CPU param backup before any in-place
+        # parameter update (including manual disable_auto_offload=True paths).
+        self._param_cpu_backup_dirty = True
         update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
 
         if update_successful:
@@ -738,9 +741,21 @@ class MegatronEngine(BaseEngine):
         """Return True iff all managed parameters are currently offloaded from device."""
         return is_megatron_model_offloaded(self.module)
 
+    def supports_keep_param_on_device(self) -> bool:
+        """MegatronEngine supports keeping params resident across adjacent stages."""
+        return True
+
     def can_discard_param_offload(self) -> bool:
         """Return True when param_data can be discarded without D2H copy on offload."""
-        return self._is_offload_param and is_megatron_model_cpu_backup_ready(self.module)
+        return (
+            self._is_offload_param
+            and not getattr(self, "_param_cpu_backup_dirty", False)
+            and is_megatron_model_cpu_backup_ready(self.module, require_offloaded=False)
+        )
+
+    def is_param_cpu_backup_dirty(self) -> bool:
+        """Return True when resident device params have been updated without syncing cpu_data."""
+        return bool(getattr(self, "_param_cpu_backup_dirty", False))
 
     def to(
         self,
@@ -749,6 +764,7 @@ class MegatronEngine(BaseEngine):
         optimizer: bool = True,
         grad: bool = True,
         discard_only: bool = False,
+        offload_param: bool = True,
     ):
         """
         Move model parameters, optimizer states, or both to the specified device.
@@ -760,6 +776,8 @@ class MegatronEngine(BaseEngine):
             optimizer: If True, move the optimizer states.
             discard_only: If True when offloading to CPU, skip the D2H copy when
                 pinned cpu_data already holds an unmodified snapshot of param_data.
+            offload_param: If False when offloading to CPU, offload grad buffers only
+                and keep param_data resident on device (marking cpu backup dirty).
         """
         super().to(device=device, model=model, optimizer=optimizer, grad=grad)
 
@@ -772,9 +790,26 @@ class MegatronEngine(BaseEngine):
             if optimizer and self.optimizer is not None:
                 load_megatron_optimizer(self.optimizer)
         elif device == "cpu":
+            will_offload_opt = bool(optimizer and self.optimizer is not None)
             if model:
-                offload_megatron_model_to_cpu(self.module, discard_only=discard_only)
-            if optimizer and self.optimizer is not None:
+                if not offload_param:
+                    self._param_cpu_backup_dirty = True
+                    offload_megatron_model_to_cpu(
+                        self.module,
+                        discard_only=True,
+                        offload_param=False,
+                        empty_cache=not will_offload_opt,
+                    )
+                else:
+                    effective_discard = discard_only and not getattr(self, "_param_cpu_backup_dirty", False)
+                    offload_megatron_model_to_cpu(
+                        self.module,
+                        discard_only=effective_discard,
+                        offload_param=True,
+                        empty_cache=not will_offload_opt,
+                    )
+                    self._param_cpu_backup_dirty = False
+            if will_offload_opt:
                 offload_megatron_optimizer(self.optimizer)
         else:
             raise ValueError(f"Invalid device type: {device}")
@@ -785,6 +820,7 @@ class MegatronEngine(BaseEngine):
 
     def restore_model_from_cpu(self, saved_state: Any) -> None:
         """Restore Megatron model parameters from CPU memory."""
+        self._param_cpu_backup_dirty = True
         restore_megatron_model_from_cpu(self.module, saved_state)
 
     def get_data_parallel_rank(self):
@@ -837,6 +873,7 @@ class MegatronEngine(BaseEngine):
         torch.distributed.barrier()
         if self._is_offload_param:
             offload_megatron_model_to_cpu(self.module)
+            self._param_cpu_backup_dirty = False
 
     def load_checkpoint(
         self, local_path: str, hdfs_path: str | None = None, del_local_after_load: bool = True, **kwargs
@@ -861,11 +898,15 @@ class MegatronEngine(BaseEngine):
             # device type 'cpu' to a tensor with device type 'cuda'"). Bring the
             # optimizer back to the GPU first; it is offloaded again below.
             load_megatron_optimizer(self.optimizer)
+        # Mark backup dirty before checkpoint loading mutates weights so partial
+        # load failures can never leave a stale CPU snapshot marked clean.
+        self._param_cpu_backup_dirty = True
         self.checkpoint_mananager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
         if self._is_offload_param:
             offload_megatron_model_to_cpu(self.module)
+            self._param_cpu_backup_dirty = False
         if self._is_offload_optimizer:
             offload_megatron_optimizer(self.optimizer)
 
