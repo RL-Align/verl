@@ -65,6 +65,7 @@ from verl.workers.engine.megatron.utils.megatron_utils import (
     offload_megatron_optimizer,
     register_megatron_training_hooks,
     restore_megatron_model_from_cpu,
+    sync_megatron_model_cpu_backup,
     unwrap_model,
 )
 from verl.workers.engine.megatron.utils.peft_utils import build_peft_config_for_vllm
@@ -712,8 +713,11 @@ class MegatronEngine(BaseEngine):
         # free cached blocks before grad-norm all_reduce to reduce OOM on tight VRAM.
         if getattr(self, "_distillation_use_topk_active", False):
             get_torch_device().empty_cache()
+        self._wait_async_opt_load()
+        self.wait_param_cpu_backup_done()
         # Conservatively invalidate pinned CPU param backup before any in-place
         # parameter update (including manual disable_auto_offload=True paths).
+        self._param_d2h_clears_dirty = False
         self._param_cpu_backup_dirty = True
         update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
 
@@ -741,21 +745,215 @@ class MegatronEngine(BaseEngine):
         """Return True iff all managed parameters are currently offloaded from device."""
         return is_megatron_model_offloaded(self.module)
 
+    def _get_copy_stream(self):
+        stream = getattr(self, "_async_copy_stream", None)
+        if stream is None:
+            stream = get_torch_device().Stream()
+            self._async_copy_stream = stream
+        return stream
+
+    def has_pending_opt_load(self) -> bool:
+        """Return True when an async optimizer H2D load has not yet been confirmed complete."""
+        return bool(getattr(self, "_opt_load_event", None) is not None or getattr(self, "_opt_load_pending", False))
+
+    def _wait_async_opt_load(self) -> None:
+        ev = getattr(self, "_opt_load_event", None)
+        pending = bool(getattr(self, "_opt_load_pending", False))
+        if ev is None:
+            if not pending:
+                return
+            copy_stream = getattr(self, "_opt_load_stream", None) or getattr(self, "_async_copy_stream", None)
+            if copy_stream is None or not hasattr(copy_stream, "synchronize"):
+                raise RuntimeError(
+                    "Pending async optimizer H2D load cannot be synchronized without an event or copy stream"
+                )
+            copy_stream.synchronize()
+            self._opt_load_pending = False
+            self._opt_load_stream = None
+            return
+        try:
+            get_torch_device().current_stream().wait_event(ev)
+        except BaseException:
+            self._opt_load_pending = True
+            copy_stream = getattr(self, "_opt_load_stream", None) or getattr(self, "_async_copy_stream", None)
+            if copy_stream is not None and hasattr(copy_stream, "synchronize"):
+                try:
+                    copy_stream.synchronize()
+                except BaseException:
+                    # Neither wait_event nor fallback synchronize succeeded; keep pending state set.
+                    raise
+                else:
+                    self._opt_load_event = None
+                    self._opt_load_pending = False
+                    self._opt_load_stream = None
+            raise
+        else:
+            self._opt_load_event = None
+            self._opt_load_pending = False
+            self._opt_load_stream = None
+
+    def _iter_sub_optimizers(self):
+        if hasattr(self.optimizer, "chained_optimizers"):
+            return self.optimizer.chained_optimizers
+        return [self.optimizer]
+
+    def _can_async_load_optimizer(self, dev_mod) -> bool:
+        if not (hasattr(dev_mod, "Stream") and hasattr(dev_mod, "Event") and hasattr(dev_mod, "current_stream")):
+            return False
+        for _opt in self._iter_sub_optimizers():
+            if _opt.optimizer is not None and hasattr(_opt.optimizer, "_move_new_state_to_right_device"):
+                return False
+        return True
+
+    def _record_optimizer_streams(self, consumer_stream) -> None:
+        def _record_group(group):
+            if group is None:
+                return
+            if isinstance(group, list):
+                for item in group:
+                    _record_group(item)
+            elif hasattr(group, "data") and group.data.device.type != "cpu":
+                group.data.record_stream(consumer_stream)
+
+        for _opt in self._iter_sub_optimizers():
+            if hasattr(_opt, "shard_fp32_from_float16_groups"):
+                _record_group(_opt.shard_fp32_from_float16_groups)
+            if _opt.optimizer is not None:
+                for v in _opt.optimizer.state.values():
+                    for k in ("exp_avg", "exp_avg_sq", "master_param"):
+                        if k in v and isinstance(v[k], torch.Tensor) and v[k].device.type != "cpu":
+                            v[k].record_stream(consumer_stream)
+
     def supports_keep_param_on_device(self) -> bool:
         """MegatronEngine supports keeping params resident across adjacent stages."""
         return True
+
+    def has_pending_param_cpu_backup(self) -> bool:
+        """Return True when an async param D2H backup has not yet been confirmed complete."""
+        return bool(getattr(self, "_param_d2h_event", None) is not None or getattr(self, "_param_d2h_pending", False))
 
     def can_discard_param_offload(self) -> bool:
         """Return True when param_data can be discarded without D2H copy on offload."""
         return (
             self._is_offload_param
             and not getattr(self, "_param_cpu_backup_dirty", False)
+            and not self.has_pending_param_cpu_backup()
             and is_megatron_model_cpu_backup_ready(self.module, require_offloaded=False)
         )
 
     def is_param_cpu_backup_dirty(self) -> bool:
         """Return True when resident device params have been updated without syncing cpu_data."""
         return bool(getattr(self, "_param_cpu_backup_dirty", False))
+
+    def sync_param_to_cpu_backup(self, non_blocking: bool = False) -> None:
+        """Copy resident device param_data into pinned cpu_data, optionally on a shared copy stream.
+
+        When enqueued asynchronously, ``_param_cpu_backup_dirty`` remains ``True`` until
+        :meth:`wait_param_cpu_backup_done` confirms ``Event.synchronize()`` completed without error.
+        Once DMA submission begins, ``_param_d2h_pending`` remains sticky until confirmed via
+        event or ``copy_stream.synchronize()``.
+        """
+        self.wait_param_cpu_backup_done()
+        dev_mod = get_torch_device()
+        if non_blocking and hasattr(dev_mod, "Stream") and hasattr(dev_mod, "Event"):
+            stream = self._get_copy_stream()
+
+            def _on_copy_start(copy_stream):
+                self._param_d2h_pending = True
+                self._param_d2h_stream = copy_stream
+
+            def _store_event(ev):
+                self._param_d2h_event = ev
+                self._param_d2h_pending = True
+                self._param_d2h_stream = stream
+
+            def _on_sync_fallback_done():
+                self._param_d2h_event = None
+                self._param_d2h_pending = False
+                self._param_d2h_stream = None
+
+            self._param_d2h_clears_dirty = False
+            try:
+                event = sync_megatron_model_cpu_backup(
+                    self.module,
+                    non_blocking=True,
+                    stream=stream,
+                    on_event=_store_event,
+                    on_copy_start=_on_copy_start,
+                    on_sync_fallback_done=_on_sync_fallback_done,
+                )
+            except BaseException:
+                self._param_d2h_clears_dirty = False
+                try:
+                    self.wait_param_cpu_backup_done()
+                except BaseException:
+                    logger.exception("Secondary error draining partial param D2H backup after copy failure")
+                raise
+            if event is not None:
+                self._param_d2h_event = event
+                self._param_d2h_pending = True
+                self._param_d2h_stream = stream
+                self._param_d2h_clears_dirty = True
+            else:
+                self._param_d2h_event = None
+                self._param_d2h_pending = False
+                self._param_d2h_stream = None
+                self._param_d2h_clears_dirty = False
+                self._param_cpu_backup_dirty = False
+        else:
+            sync_megatron_model_cpu_backup(self.module, non_blocking=False)
+            self._param_d2h_event = None
+            self._param_d2h_pending = False
+            self._param_d2h_stream = None
+            self._param_d2h_clears_dirty = False
+            self._param_cpu_backup_dirty = False
+
+    def wait_param_cpu_backup_done(self) -> None:
+        """Synchronize any in-flight async param D2H backup before freeing/reusing device storage.
+
+        Retains ``_param_d2h_event`` / ``_param_d2h_pending`` if neither ``event.synchronize()``
+        nor fallback ``copy_stream.synchronize()`` confirms completion, keeping DMA status visibly
+        pending and blocking subsequent storage release or overwrite.
+        """
+        ev = getattr(self, "_param_d2h_event", None)
+        pending = bool(getattr(self, "_param_d2h_pending", False))
+        if ev is None:
+            self._param_d2h_clears_dirty = False
+            if not pending:
+                return
+            copy_stream = getattr(self, "_param_d2h_stream", None) or getattr(self, "_async_copy_stream", None)
+            if copy_stream is None or not hasattr(copy_stream, "synchronize"):
+                raise RuntimeError(
+                    "Pending async param D2H backup cannot be synchronized without an event or copy stream"
+                )
+            copy_stream.synchronize()
+            self._param_d2h_pending = False
+            self._param_d2h_stream = None
+            return
+        clears_dirty = bool(getattr(self, "_param_d2h_clears_dirty", False))
+        try:
+            ev.synchronize()
+        except BaseException:
+            self._param_d2h_clears_dirty = False
+            self._param_d2h_pending = True
+            copy_stream = getattr(self, "_param_d2h_stream", None) or getattr(self, "_async_copy_stream", None)
+            if copy_stream is not None and hasattr(copy_stream, "synchronize"):
+                try:
+                    copy_stream.synchronize()
+                except BaseException:
+                    pass
+                else:
+                    self._param_d2h_event = None
+                    self._param_d2h_pending = False
+                    self._param_d2h_stream = None
+            raise
+        else:
+            self._param_d2h_event = None
+            self._param_d2h_pending = False
+            self._param_d2h_stream = None
+            self._param_d2h_clears_dirty = False
+            if clears_dirty:
+                self._param_cpu_backup_dirty = False
 
     def to(
         self,
@@ -785,14 +983,85 @@ class MegatronEngine(BaseEngine):
 
         assert device in (device_name, "cpu")
         if device == device_name:
+            self.wait_param_cpu_backup_done()
             if model:
                 load_megatron_model_to_gpu(self.module, load_grad=grad)
             if optimizer and self.optimizer is not None:
-                load_megatron_optimizer(self.optimizer)
+                self._wait_async_opt_load()
+                dev_mod = get_torch_device()
+                if self._can_async_load_optimizer(dev_mod):
+                    copy_stream = self._get_copy_stream()
+                    cur_stream = dev_mod.current_stream()
+                    start_ev = dev_mod.Event()
+                    start_ev.record(cur_stream)
+                    copy_stream.wait_event(start_ev)
+                    try:
+                        with dev_mod.stream(copy_stream):
+                            load_exc: BaseException | None = None
+                            record_exc: BaseException | None = None
+                            self._opt_load_pending = True
+                            self._opt_load_stream = copy_stream
+                            try:
+                                load_megatron_optimizer(self.optimizer)
+                            except BaseException as exc:
+                                load_exc = exc
+                                raise
+                            finally:
+                                try:
+                                    self._record_optimizer_streams(cur_stream)
+                                except BaseException as exc:
+                                    record_exc = exc
+                                finally:
+                                    try:
+                                        done_ev = dev_mod.Event()
+                                        done_ev.record(copy_stream)
+                                        self._opt_load_event = done_ev
+                                    except BaseException as ev_exc:
+                                        self._opt_load_event = None
+                                        sync_exc: BaseException | None = None
+                                        synced = False
+                                        if hasattr(copy_stream, "synchronize"):
+                                            try:
+                                                copy_stream.synchronize()
+                                            except BaseException as exc:
+                                                sync_exc = exc
+                                            else:
+                                                synced = True
+                                        if synced:
+                                            self._opt_load_pending = False
+                                            self._opt_load_stream = None
+                                            if load_exc is None and record_exc is None:
+                                                raise ev_exc
+                                        else:
+                                            # Keep _opt_load_pending=True and _opt_load_stream=copy_stream!
+                                            if load_exc is not None or record_exc is not None:
+                                                logger.exception(
+                                                    "Secondary error syncing copy_stream after H2D event failure: %s",
+                                                    sync_exc or ev_exc,
+                                                )
+                                            elif sync_exc is not None:
+                                                raise sync_exc from ev_exc
+                                            else:
+                                                raise ev_exc
+                                if load_exc is None and record_exc is not None:
+                                    raise record_exc
+                    except BaseException:
+                        # Order cur_stream after any partial H2D copies without masking primary failure.
+                        try:
+                            self._wait_async_opt_load()
+                        except BaseException:
+                            logger.exception("Secondary error draining async optimizer H2D load after primary failure")
+                        raise
+                else:
+                    # Current-stream fallback for HybridDeviceOptimizer and non-stream devices.
+                    load_megatron_optimizer(self.optimizer)
         elif device == "cpu":
+            self._wait_async_opt_load()
+            self.wait_param_cpu_backup_done()
             will_offload_opt = bool(optimizer and self.optimizer is not None)
             if model:
                 if not offload_param:
+                    self._param_d2h_clears_dirty = False
                     self._param_cpu_backup_dirty = True
                     offload_megatron_model_to_cpu(
                         self.module,
@@ -808,6 +1077,7 @@ class MegatronEngine(BaseEngine):
                         offload_param=True,
                         empty_cache=not will_offload_opt,
                     )
+                    self._param_d2h_clears_dirty = False
                     self._param_cpu_backup_dirty = False
             if will_offload_opt:
                 offload_megatron_optimizer(self.optimizer)
@@ -820,6 +1090,8 @@ class MegatronEngine(BaseEngine):
 
     def restore_model_from_cpu(self, saved_state: Any) -> None:
         """Restore Megatron model parameters from CPU memory."""
+        self.wait_param_cpu_backup_done()
+        self._param_d2h_clears_dirty = False
         self._param_cpu_backup_dirty = True
         restore_megatron_model_from_cpu(self.module, saved_state)
 
@@ -864,6 +1136,8 @@ class MegatronEngine(BaseEngine):
             global_step: Integer training step number for naming.
             max_ckpt_to_keep: Maximum number of recent checkpoints to retain.
         """
+        self._wait_async_opt_load()
+        self.wait_param_cpu_backup_done()
         origin_module_device = get_megatron_module_device(self.module)
         if self._is_offload_param or origin_module_device == "cpu":
             load_megatron_model_to_gpu(self.module, load_grad=True)
@@ -886,6 +1160,8 @@ class MegatronEngine(BaseEngine):
             hdfs_path: Optional HDFS path where checkpoint is stored.
             del_local_after_load: Whether to delete local copy after loading.
         """
+        self._wait_async_opt_load()
+        self.wait_param_cpu_backup_done()
         if self._is_offload_param:
             load_megatron_model_to_gpu(self.module)
         if self._is_offload_optimizer:
@@ -900,6 +1176,7 @@ class MegatronEngine(BaseEngine):
             load_megatron_optimizer(self.optimizer)
         # Mark backup dirty before checkpoint loading mutates weights so partial
         # load failures can never leave a stale CPU snapshot marked clean.
+        self._param_d2h_clears_dirty = False
         self._param_cpu_backup_dirty = True
         self.checkpoint_mananager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load

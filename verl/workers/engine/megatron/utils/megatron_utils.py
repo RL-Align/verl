@@ -613,6 +613,108 @@ def offload_megatron_model_to_cpu(
 
 
 @torch.no_grad()
+def sync_megatron_model_cpu_backup(
+    models,
+    non_blocking: bool = False,
+    stream=None,
+    on_event=None,
+    on_copy_start=None,
+    on_sync_fallback_done=None,
+):
+    """Copy resident GPU DDP param_data into preexisting pinned cpu_data without freeing GPU storage.
+
+    When ``non_blocking=True`` and ``stream`` is provided:
+    - ``on_copy_start(stream)`` (if supplied) is invoked immediately before the first
+      ``copy_(..., non_blocking=True)`` on ``stream`` so callers can mark sticky pending
+      state once DMA submission begins without falsely flagging pre-submission failures.
+    - A completion event is always recorded on ``stream`` in a ``finally`` block (even if
+      a later buffer raises) and passed to ``on_event`` before re-raising.
+    - If creating or recording the completion event fails, falls back to
+      ``stream.synchronize()`` and invokes ``on_sync_fallback_done()`` ONLY when that
+      fallback synchronize succeeds, while preserving any primary copy exception.
+    """
+    from contextlib import nullcontext
+
+    dev_mod = get_torch_device()
+    done_event = None
+    use_stream = bool(non_blocking and stream is not None)
+    copy_started = False
+    if use_stream:
+        src_ready = dev_mod.Event()
+        src_ready.record(dev_mod.current_stream())
+        stream.wait_event(src_ready)
+        ctx = dev_mod.stream(stream)
+    else:
+        ctx = nullcontext()
+    with ctx:
+        primary_exc: BaseException | None = None
+        try:
+            for model_chunk in models:
+                if isinstance(model_chunk, DDP):
+                    for buffers in (model_chunk.buffers, model_chunk.expert_parallel_buffers):
+                        for buffer in buffers:
+                            if buffer.param_data.storage().size() > 0:
+                                existing = getattr(buffer.param_data, "cpu_data", None)
+                                if existing is None:
+                                    buffer.param_data.cpu_data = torch.empty(
+                                        buffer.param_data.size(),
+                                        dtype=buffer.param_data.dtype,
+                                        device="cpu",
+                                        pin_memory=True,
+                                    )
+                                    buffer.param_data_size = buffer.param_data.storage().size()
+                                else:
+                                    assert existing.shape == buffer.param_data.shape, (
+                                        f"cpu_data shape {tuple(existing.shape)} != "
+                                        f"param_data shape {tuple(buffer.param_data.shape)}; "
+                                        "reallocating would reintroduce the 2x peak."
+                                    )
+                                    assert existing.dtype == buffer.param_data.dtype, (
+                                        f"cpu_data dtype {existing.dtype} != "
+                                        f"param_data dtype {buffer.param_data.dtype}; "
+                                        "reallocating would reintroduce the 2x peak."
+                                    )
+                                if use_stream and not copy_started:
+                                    copy_started = True
+                                    if on_copy_start is not None:
+                                        on_copy_start(stream)
+                                buffer.param_data.cpu_data.copy_(buffer.param_data.data, non_blocking=non_blocking)
+        except BaseException as exc:
+            primary_exc = exc
+            raise
+        finally:
+            if use_stream:
+                try:
+                    done_event = dev_mod.Event()
+                    done_event.record(stream)
+                    if on_event is not None:
+                        on_event(done_event)
+                except BaseException as ev_exc:
+                    done_event = None
+                    sync_exc: BaseException | None = None
+                    synced = False
+                    if hasattr(stream, "synchronize"):
+                        try:
+                            stream.synchronize()
+                        except BaseException as exc:
+                            sync_exc = exc
+                        else:
+                            synced = True
+                    if synced and on_sync_fallback_done is not None:
+                        on_sync_fallback_done()
+                    if primary_exc is not None:
+                        logger.exception(
+                            "Secondary error recording/draining D2H backup completion event: %s",
+                            sync_exc or ev_exc,
+                        )
+                    elif sync_exc is not None:
+                        raise sync_exc from ev_exc
+                    else:
+                        raise ev_exc
+    return done_event
+
+
+@torch.no_grad()
 def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
     """
     Load megatron model to GPU.
@@ -676,7 +778,13 @@ def offload_megatron_copy_params(optimizers):
     def offload_tensor_to_cpu(tensor):
         if tensor is None:
             return
-        tensor.data = tensor.data.to("cpu", non_blocking=True)
+        if tensor.data.device.type != "cpu":
+            cpu_buf = getattr(tensor, "_pinned_cpu_buf", None)
+            if cpu_buf is None or cpu_buf.shape != tensor.data.shape or cpu_buf.dtype != tensor.data.dtype:
+                cpu_buf = torch.empty(tensor.data.shape, dtype=tensor.data.dtype, device="cpu", pin_memory=True)
+                tensor._pinned_cpu_buf = cpu_buf
+            cpu_buf.copy_(tensor.data, non_blocking=True)
+            tensor.data = cpu_buf
 
     def offload_group_to_cpu(group):
         if group is None:
@@ -764,16 +872,30 @@ def offload_megatron_optimizer(optimizers):
             if not all(
                 hasattr(_opt.optimizer, attr) for attr in ("sub_optimizers", "inner_param_to_orig_param", "state")
             ):
-                opt_state_dict_values = _opt.optimizer.state.values()
-                for v in opt_state_dict_values:
-                    if "exp_avg" in v:
-                        v["exp_avg"] = v["exp_avg"].to("cpu", non_blocking=True)
-                    if "exp_avg_sq" in v:
-                        v["exp_avg_sq"] = v["exp_avg_sq"].to("cpu", non_blocking=True)
-                    # Offload additional optimizer state that is stored under
-                    # "master_param" when use_precision_aware_optimizer=True.
-                    if "master_param" in v:
-                        v["master_param"] = v["master_param"].to("cpu", non_blocking=True)
+                pin_cache = getattr(_opt.optimizer, "_pinned_state_cache", None)
+                if pin_cache is None:
+                    pin_cache = {}
+                    _opt.optimizer._pinned_state_cache = pin_cache
+                live_keys = set()
+                for state_id, v in _opt.optimizer.state.items():
+                    for k in ("exp_avg", "exp_avg_sq", "master_param"):
+                        if k in v:
+                            ck = (id(state_id), k)
+                            live_keys.add(ck)
+                            if v[k].device.type != "cpu":
+                                t = v[k]
+                                cpu_buf = pin_cache.get(ck)
+                                if cpu_buf is None or cpu_buf.shape != t.shape or cpu_buf.dtype != t.dtype:
+                                    cpu_buf = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
+                                    pin_cache[ck] = cpu_buf
+                                cpu_buf.copy_(t, non_blocking=True)
+                                v[k] = cpu_buf
+                stale_keys = [ck for ck in pin_cache if ck not in live_keys]
+                if stale_keys:
+                    # Wait for any enqueued non-blocking D2H copies before dropping stale pinned buffers.
+                    get_torch_device().synchronize()
+                    for ck in stale_keys:
+                        del pin_cache[ck]
 
         try:
             # Free TransformerEngine's dummy weight gradients cache
