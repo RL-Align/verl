@@ -134,12 +134,62 @@ def get_nccl_backend() -> str:
 # ---------------------------------------------------------------------------
 
 
+def _get_active_alloc_conf() -> str:
+    """Return the effective allocator config string for the active accelerator backend.
+
+    Matches PyTorch C++ ``AcceleratorAllocatorConfig`` alias and presence precedence:
+    - Under ``device_name == "cuda"`` (CUDA and ROCm): ``PYTORCH_CUDA_ALLOC_CONF`` >
+      ``PYTORCH_HIP_ALLOC_CONF`` > ``PYTORCH_ALLOC_CONF``.
+    - Under ``device_name == "npu"``: ``PYTORCH_NPU_ALLOC_CONF`` > ``PYTORCH_ALLOC_CONF``.
+    - Present-but-empty aliases (``""``) take precedence over lower-priority variables.
+    """
+    device_name = getattr(get_platform(), "device_name", None)
+    if device_name == "npu":
+        env_vars = ("PYTORCH_NPU_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+    elif device_name == "cuda":
+        env_vars = ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+    else:
+        env_vars = (
+            "PYTORCH_NPU_ALLOC_CONF",
+            "PYTORCH_CUDA_ALLOC_CONF",
+            "PYTORCH_HIP_ALLOC_CONF",
+            "PYTORCH_ALLOC_CONF",
+        )
+    for env_var in env_vars:
+        val = os.environ.get(env_var)
+        if val is not None:
+            return val
+    return ""
+
+
+def _parse_expandable_segments_conf(alloc_conf: str) -> bool | None:
+    """Parse ``expandable_segments`` from a PyTorch allocator config string.
+
+    Matches PyTorch's whitespace-insensitive ``key:value`` tokenization;
+    when specified multiple times, the last valid entry wins.
+    """
+    result: bool | None = None
+    for item in alloc_conf.split(","):
+        if ":" not in item:
+            continue
+        key, val = item.split(":", 1)
+        if key.strip().lower() == "expandable_segments":
+            norm_val = val.strip().lower()
+            if norm_val == "false":
+                result = False
+            elif norm_val == "true":
+                result = True
+    return result
+
+
 def set_expandable_segments(enable: bool) -> None:
     """Configure memory allocator expandable segments setting.
 
     Args:
         enable: If True, enable expandable segments. If False, disable them.
     """
+    if enable and _parse_expandable_segments_conf(_get_active_alloc_conf()) is False:
+        return
     get_platform().set_allocator_settings(f"expandable_segments:{enable}")
 
 

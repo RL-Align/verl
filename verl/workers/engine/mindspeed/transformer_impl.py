@@ -73,7 +73,14 @@ class MindspeedEngineWithLMHead(MegatronEngineWithLMHead):
         _mindspeed_repatch(self.engine_config)
         super()._init_device_mesh()
 
-    def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
+    def to(
+        self,
+        device: str,
+        model: bool = True,
+        optimizer: bool = True,
+        grad: bool = True,
+        **kwargs,
+    ):
         """
         Move model parameters, optimizer states, or both to the specified device.
         Note that this function executes irrespective of offload config. It serves as manual control
@@ -84,7 +91,7 @@ class MindspeedEngineWithLMHead(MegatronEngineWithLMHead):
             optimizer: If True, move the optimizer states.
         """
         reset_fp8_reuse_quantized_weight(self, device, model, optimizer, grad)
-        super().to(device=device, model=model, optimizer=optimizer, grad=grad)
+        super().to(device=device, model=model, optimizer=optimizer, grad=grad, **kwargs)
 
 
 @EngineRegistry.register(model_type="value_model", backend="megatron", device="npu")
