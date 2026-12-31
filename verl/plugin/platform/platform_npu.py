@@ -173,6 +173,10 @@ class PlatformNPU(PlatformBase):
     # ------------------------------------------------------------------
 
     def is_ipc_supported(self) -> bool:
+        cached = getattr(self, "_ipc_supported_cache", None)
+        if cached is not None:
+            return cached
+
         import subprocess
 
         from verl.utils.device import AscendHardwareVersion, check_ipc_version_support, get_npu_versions
@@ -184,9 +188,13 @@ class PlatformNPU(PlatformBase):
         except Exception as e:
             raise RuntimeError(f"Error checking IPC support: {e}") from e
 
-        if hardware_version == AscendHardwareVersion.A5:
-            return True
-        return check_ipc_version_support(software_version, cann_version)
+        result = (
+            True
+            if hardware_version == AscendHardwareVersion.A5
+            else check_ipc_version_support(software_version, cann_version)
+        )
+        self._ipc_supported_cache = result
+        return result
 
     # ------------------------------------------------------------------
     # Profiling helpers

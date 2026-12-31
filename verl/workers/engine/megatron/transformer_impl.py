@@ -66,6 +66,8 @@ from verl.utils.megatron_utils import (
     check_mtp_config,
     get_megatron_module_device,
     get_megatron_mtp_loss,
+    is_megatron_model_cpu_backup_ready,
+    is_megatron_model_offloaded,
     load_megatron_model_to_gpu,
     load_megatron_optimizer,
     offload_megatron_model_to_cpu,
@@ -723,7 +725,22 @@ class MegatronEngine(BaseEngine):
         self.lr_scheduler.step(1)
         return get_megatron_last_lr(self.optimizer)
 
-    def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
+    def is_param_offloaded(self) -> bool:
+        """Return True iff all managed parameters are currently offloaded from device."""
+        return is_megatron_model_offloaded(self.module)
+
+    def can_discard_param_offload(self) -> bool:
+        """Return True when param_data can be discarded without D2H copy on offload."""
+        return self._is_offload_param and is_megatron_model_cpu_backup_ready(self.module)
+
+    def to(
+        self,
+        device: str,
+        model: bool = True,
+        optimizer: bool = True,
+        grad: bool = True,
+        discard_only: bool = False,
+    ):
         """
         Move model parameters, optimizer states, or both to the specified device.
         Note that this function executes irrespective of offload config. It serves as manual control
@@ -732,6 +749,8 @@ class MegatronEngine(BaseEngine):
             device: Target device identifier.
             model: If True, move the model.
             optimizer: If True, move the optimizer states.
+            discard_only: If True when offloading to CPU, skip the D2H copy when
+                pinned cpu_data already holds an unmodified snapshot of param_data.
         """
         super().to(device=device, model=model, optimizer=optimizer, grad=grad)
 
@@ -745,7 +764,7 @@ class MegatronEngine(BaseEngine):
                 load_megatron_optimizer(self.optimizer)
         elif device == "cpu":
             if model:
-                offload_megatron_model_to_cpu(self.module)
+                offload_megatron_model_to_cpu(self.module, discard_only=discard_only)
             if optimizer and self.optimizer is not None:
                 offload_megatron_optimizer(self.optimizer)
         else:
