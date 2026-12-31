@@ -545,8 +545,14 @@ def offload_megatron_model_to_cpu(
                         # subsequent calls -- a mismatch means a caller rebuilt
                         # param_data under us, which is a bug we want surfaced
                         # rather than silently worked around.
+                        h2d_copy_failed = bool(getattr(buffer.param_data, "_h2d_copy_failed", False))
                         existing = getattr(buffer.param_data, "cpu_data", None)
                         if existing is None:
+                            if h2d_copy_failed:
+                                raise RuntimeError(
+                                    "Cannot offload param_data after failed H2D copy without an existing "
+                                    "cpu_data backup."
+                                )
                             buffer.param_data.cpu_data = torch.empty(
                                 buffer.param_data.size(),
                                 dtype=buffer.param_data.dtype,
@@ -566,14 +572,17 @@ def offload_megatron_model_to_cpu(
                                 "reallocating would reintroduce the 2x peak."
                             )
                         # When discard_only=True and cpu_data already holds an unmodified
-                        # snapshot (e.g. after read-only weight export), release GPU storage
-                        # directly without a redundant full-model D2H copy.
-                        if not (discard_only and existing is not None):
+                        # snapshot (e.g. after read-only weight export), or when a prior
+                        # H2D copy_ failed leaving device storage uninitialized, release
+                        # GPU storage directly without overwriting valid cpu_data.
+                        if not ((discard_only or h2d_copy_failed) and existing is not None):
                             # Synchronous D2H copy into the preexisting pinned
                             # buffer; must complete before resize_(0) frees the
                             # GPU storage.
                             buffer.param_data.cpu_data.copy_(buffer.param_data.data, non_blocking=False)
                         buffer.param_data.storage().resize_(0)
+                        if h2d_copy_failed:
+                            buffer.param_data._h2d_copy_failed = False
 
                     if offload_param:
                         assert buffer.param_data_size == buffer.param_data.cpu_data.storage().size()
@@ -654,6 +663,10 @@ def sync_megatron_model_cpu_backup(
                     for buffers in (model_chunk.buffers, model_chunk.expert_parallel_buffers):
                         for buffer in buffers:
                             if buffer.param_data.storage().size() > 0:
+                                if getattr(buffer.param_data, "_h2d_copy_failed", False):
+                                    raise RuntimeError(
+                                        "Cannot sync cpu_data backup from param_data whose previous H2D copy failed."
+                                    )
                                 existing = getattr(buffer.param_data, "cpu_data", None)
                                 if existing is None:
                                     buffer.param_data.cpu_data = torch.empty(
@@ -740,10 +753,25 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
                             # zero in-place with current storage.
                             buffer.grad_data.zero_()
 
-                    if buffer.param_data.storage().size() == 0:
-                        buffer.param_data.storage().resize_(buffer.param_data_size)
-                        # copy data from cpu to cuda
-                        buffer.param_data.copy_(buffer.param_data.cpu_data, non_blocking=True)
+                    current_param_size = buffer.param_data.storage().size()
+                    if current_param_size == 0 or getattr(buffer.param_data, "_h2d_copy_failed", False):
+                        buffer.param_data._h2d_copy_failed = True
+                        try:
+                            if current_param_size != buffer.param_data_size:
+                                buffer.param_data.storage().resize_(buffer.param_data_size)
+                            # copy data from cpu to cuda
+                            buffer.param_data.copy_(buffer.param_data.cpu_data, non_blocking=True)
+                        except BaseException:
+                            try:
+                                if buffer.param_data.storage().size() != 0:
+                                    buffer.param_data.storage().resize_(0)
+                            except BaseException:
+                                logger.exception("Failed to reset device storage after H2D param load failure")
+                            else:
+                                buffer.param_data._h2d_copy_failed = False
+                            raise
+                        else:
+                            buffer.param_data._h2d_copy_failed = False
 
             # Load frozen parameters that were offloaded (e.g. base model in LoRA/PEFT)
             if load_frozen_params:

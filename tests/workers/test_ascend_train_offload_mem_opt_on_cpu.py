@@ -90,11 +90,13 @@ def _import_megatron_utils():
 class _FakeStorage:
     def __init__(self, size: int):
         self._size = size
+        self.resize_calls: list[int] = []
 
     def size(self) -> int:
         return self._size
 
     def resize_(self, new_size: int) -> None:
+        self.resize_calls.append(new_size)
         self._size = new_size
 
 
@@ -417,6 +419,483 @@ def test_base_engine_ctx_keep_param_on_device_for_megatron_and_non_megatron(monk
     ]
 
 
+@pytest.mark.parametrize("can_discard", [False, True])
+def test_base_engine_ctx_exception_exit_forces_offload_and_resets_mode(monkeypatch, can_discard):
+    """BaseEngineCtx must retain params only on normal exit; exception exit must offload and reset mode."""
+    from verl.workers.engine import base as base_mod
+
+    monkeypatch.setattr(base_mod, "get_device_name", lambda: "npu")
+
+    class _MegatronLikeEngine(base_mod.BaseEngine):
+        def __init__(self, *, fail_on_cpu_to: bool = False):
+            self.mode = None
+            self._fail_on_cpu_to = fail_on_cpu_to
+            self.to_calls: list[tuple] = []
+
+        @property
+        def is_param_offload_enabled(self):
+            return True
+
+        @property
+        def is_optimizer_offload_enabled(self):
+            return True
+
+        def supports_keep_param_on_device(self) -> bool:
+            return True
+
+        def can_discard_param_offload(self) -> bool:
+            return can_discard
+
+        def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True, **kwargs):
+            self.to_calls.append((device, model, optimizer, grad, kwargs))
+            if self._fail_on_cpu_to and device == "cpu":
+                raise RuntimeError("cpu offload failed")
+
+    # mode="eval": normal exit retains params on device and resets mode.
+    eng_eval_ok = _MegatronLikeEngine()
+    with base_mod.BaseEngineCtx(eng_eval_ok, "eval", keep_param_on_device=True):
+        assert eng_eval_ok.mode == "eval"
+    assert eng_eval_ok.mode is None
+    assert eng_eval_ok.to_calls == [("npu", True, False, False, {})]
+
+    # mode="eval": exception exit forces offload back to CPU and resets mode.
+    eng_eval_err = _MegatronLikeEngine()
+    with pytest.raises(RuntimeError, match="eval failed"):
+        with base_mod.BaseEngineCtx(eng_eval_err, "eval", keep_param_on_device=True):
+            assert eng_eval_err.mode == "eval"
+            raise RuntimeError("eval failed")
+    assert eng_eval_err.mode is None
+    expected_eval_kwargs = {"discard_only": True} if can_discard else {}
+    assert eng_eval_err.to_calls == [
+        ("npu", True, False, False, {}),
+        ("cpu", True, False, False, expected_eval_kwargs),
+    ]
+
+    # mode="train": normal exit retains params via offload_param=False and resets mode.
+    eng_train_ok = _MegatronLikeEngine()
+    with base_mod.BaseEngineCtx(eng_train_ok, "train", keep_param_on_device=True):
+        assert eng_train_ok.mode == "train"
+    assert eng_train_ok.mode is None
+    assert eng_train_ok.to_calls == [
+        ("npu", True, True, True, {}),
+        ("cpu", True, True, True, {"offload_param": False}),
+    ]
+
+    # mode="train": exception exit forces full param+grad+optimizer offload (no offload_param=False) and resets mode.
+    eng_train_err = _MegatronLikeEngine()
+    with pytest.raises(RuntimeError, match="train failed"):
+        with base_mod.BaseEngineCtx(eng_train_err, "train", keep_param_on_device=True):
+            assert eng_train_err.mode == "train"
+            raise RuntimeError("train failed")
+    assert eng_train_err.mode is None
+    assert eng_train_err.to_calls == [
+        ("npu", True, True, True, {}),
+        ("cpu", True, True, True, {}),
+    ]
+
+    # Even if engine.to("cpu", ...) raises during __exit__, engine.mode is still reset to None.
+    eng_to_fail = _MegatronLikeEngine(fail_on_cpu_to=True)
+    with pytest.raises(RuntimeError, match="cpu offload failed"):
+        with base_mod.BaseEngineCtx(eng_to_fail, "train", keep_param_on_device=True):
+            raise RuntimeError("train failed")
+    assert eng_to_fail.mode is None
+
+
+def test_load_megatron_model_to_gpu_copy_failure_resizes_storage_and_preserves_cpu_data(monkeypatch):
+    """H2D copy_ failure after resize_ in #12's load_megatron_model_to_gpu must resize storage back to 0
+    so subsequent rollback offload leaves cpu_data bit-for-bit intact."""
+    with _import_megatron_utils() as mu:
+        fake_dev = _FakeStreamDevice()
+        monkeypatch.setattr(mu, "get_torch_device", lambda: fake_dev)
+
+        ddp_cls = mu.DDP
+
+        class _FakeDDPChunk(ddp_cls):
+            def __init__(self, buffers):
+                self.buffers = buffers
+                self.expert_parallel_buffers = []
+                self.module = SimpleNamespace(parameters=lambda: [])
+
+            def modules(self):
+                return []
+
+        class _FailingH2DTensor(_SpyTensor):
+            def copy_(self, src, non_blocking: bool = False):
+                self.copy_calls.append(non_blocking)
+                # Simulate uninitialized device memory inside resized storage.
+                self._tensor.fill_(-999.0)
+                raise RuntimeError("H2D async copy failed")
+
+        expected_buf0 = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        expected_buf1 = torch.tensor([5.0, 6.0, 7.0, 8.0])
+
+        param0 = _SpyTensor(torch.full((4,), -111.0), storage_size=0)
+        param0.cpu_data = _SpyTensor(expected_buf0.clone(), device_type="cpu")
+        buf0 = SimpleNamespace(
+            param_data=param0, param_data_size=4, grad_data=_SpyTensor(torch.zeros(4), storage_size=0)
+        )
+
+        param1 = _FailingH2DTensor(torch.full((4,), -222.0), storage_size=0)
+        param1.cpu_data = _SpyTensor(expected_buf1.clone(), device_type="cpu")
+        buf1 = SimpleNamespace(
+            param_data=param1, param_data_size=4, grad_data=_SpyTensor(torch.zeros(4), storage_size=0)
+        )
+
+        chunk = _FakeDDPChunk([buf0, buf1])
+
+        with pytest.raises(RuntimeError, match="H2D async copy failed"):
+            mu.load_megatron_model_to_gpu([chunk], load_grad=False, load_frozen_params=False)
+
+        assert param0.copy_calls == [True]
+        assert param0.storage().size() == 4
+        assert param1.copy_calls == [True]
+        assert param1.storage().size() == 0
+        assert param1.storage().resize_calls == [4, 0]
+
+        # Non-discard rollback offload must skip the resized-back-to-0 buffer and keep cpu_data intact.
+        mu.offload_megatron_model_to_cpu([chunk], discard_only=False)
+        assert param0.storage().size() == 0
+        assert param1.storage().size() == 0
+        assert param1.cpu_data.copy_calls == []
+        assert torch.equal(param0.cpu_data._tensor, expected_buf0)
+        assert torch.equal(param1.cpu_data._tensor, expected_buf1)
+
+
+@pytest.mark.parametrize("primary_exc_cls", [KeyboardInterrupt, RuntimeError])
+def test_load_megatron_model_to_gpu_compound_copy_and_resize_failure_preserves_cpu_data(monkeypatch, primary_exc_cls):
+    """Compound failure (H2D copy_ raises AND immediate resize_(0) raises without clearing storage)
+    must preserve the primary exception, block D2H overwrite during rollback and sync backup,
+    reset storage to 0 when rollback succeeds, and clear _h2d_copy_failed."""
+    with _import_megatron_utils() as mu:
+        fake_dev = _FakeStreamDevice()
+        monkeypatch.setattr(mu, "get_torch_device", lambda: fake_dev)
+
+        ddp_cls = mu.DDP
+
+        class _FakeDDPChunk(ddp_cls):
+            def __init__(self, buffers):
+                self.buffers = buffers
+                self.expert_parallel_buffers = []
+                self.module = SimpleNamespace(parameters=lambda: [])
+
+            def modules(self):
+                return []
+
+        class _FailFirstZeroResizeStorage(_FakeStorage):
+            def __init__(self, size: int):
+                super().__init__(size)
+                self.zero_resize_attempts = 0
+
+            def resize_(self, new_size: int) -> None:
+                if new_size == 0:
+                    self.zero_resize_attempts += 1
+                    if self.zero_resize_attempts == 1:
+                        raise RuntimeError("secondary reset failure")
+                super().resize_(new_size)
+
+        class _FailingH2DTensor(_SpyTensor):
+            def __init__(self, tensor: torch.Tensor, storage_size: int = 0):
+                super().__init__(tensor, storage_size=storage_size)
+                self._storage = _FailFirstZeroResizeStorage(storage_size)
+
+            def copy_(self, src, non_blocking: bool = False):
+                self.copy_calls.append(non_blocking)
+                self._tensor.fill_(-999.0)
+                raise primary_exc_cls("primary H2D copy failure")
+
+        expected_buf0 = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        expected_buf1 = torch.tensor([5.0, 6.0, 7.0, 8.0])
+
+        param0 = _SpyTensor(torch.full((4,), -111.0), storage_size=0)
+        param0.cpu_data = _SpyTensor(expected_buf0.clone(), device_type="cpu")
+        buf0 = SimpleNamespace(
+            param_data=param0, param_data_size=4, grad_data=_SpyTensor(torch.zeros(4), storage_size=0)
+        )
+
+        param1 = _FailingH2DTensor(torch.full((4,), -222.0), storage_size=0)
+        param1.cpu_data = _SpyTensor(expected_buf1.clone(), device_type="cpu")
+        buf1 = SimpleNamespace(
+            param_data=param1, param_data_size=4, grad_data=_SpyTensor(torch.zeros(4), storage_size=0)
+        )
+
+        chunk = _FakeDDPChunk([buf0, buf1])
+
+        with pytest.raises(primary_exc_cls, match="primary H2D copy failure"):
+            mu.load_megatron_model_to_gpu([chunk], load_grad=False, load_frozen_params=False)
+
+        assert param0.storage().size() == 4
+        assert param1.storage().size() == 4
+        assert param1.storage().zero_resize_attempts == 1
+        assert param1._h2d_copy_failed is True
+        assert mu.is_megatron_model_offloaded([chunk]) is False
+        assert mu.is_megatron_model_cpu_backup_ready([chunk], require_offloaded=True) is False
+
+        # sync_megatron_model_cpu_backup must fail closed rather than copying uninitialized -999 over cpu_data.
+        with pytest.raises(RuntimeError, match="previous H2D copy failed"):
+            mu.sync_megatron_model_cpu_backup([chunk], non_blocking=False)
+        assert torch.equal(param1.cpu_data._tensor, expected_buf1)
+
+        # Non-discard rollback skips D2H overwrite on buffer 1, succeeds resize_(0), and clears _h2d_copy_failed.
+        mu.offload_megatron_model_to_cpu([chunk], discard_only=False)
+        assert param1.storage().zero_resize_attempts == 2
+        assert param0.storage().size() == 0
+        assert param1.storage().size() == 0
+        assert getattr(param1, "_h2d_copy_failed", False) is False
+        assert param1.cpu_data.copy_calls == []
+        assert torch.equal(param0.cpu_data._tensor, expected_buf0)
+        assert torch.equal(param1.cpu_data._tensor, expected_buf1)
+        assert mu.is_megatron_model_offloaded([chunk]) is True
+        assert mu.is_megatron_model_cpu_backup_ready([chunk], require_offloaded=True) is True
+
+
+def test_load_megatron_model_to_gpu_retries_after_reset_failure_and_fail_closed_without_backup(monkeypatch):
+    """Retrying load_megatron_model_to_gpu when _h2d_copy_failed=True reloads valid weights from cpu_data,
+    and offloading a failed buffer with no cpu_data fails closed."""
+    with _import_megatron_utils() as mu:
+        fake_dev = _FakeStreamDevice()
+        monkeypatch.setattr(mu, "get_torch_device", lambda: fake_dev)
+
+        ddp_cls = mu.DDP
+
+        class _FakeDDPChunk(ddp_cls):
+            def __init__(self, buffers):
+                self.buffers = buffers
+                self.expert_parallel_buffers = []
+                self.module = SimpleNamespace(parameters=lambda: [])
+
+            def modules(self):
+                return []
+
+        class _AlwaysFailZeroResizeStorage(_FakeStorage):
+            def resize_(self, new_size: int) -> None:
+                if new_size == 0:
+                    raise RuntimeError("secondary reset failure")
+                super().resize_(new_size)
+
+        class _FlakyH2DTensor(_SpyTensor):
+            def __init__(self, tensor: torch.Tensor, storage_size: int = 0):
+                super().__init__(tensor, storage_size=storage_size)
+                self._storage = _AlwaysFailZeroResizeStorage(storage_size)
+                self.fail_next = True
+
+            def copy_(self, src, non_blocking: bool = False):
+                if self.fail_next:
+                    self.copy_calls.append(non_blocking)
+                    self._tensor.fill_(-999.0)
+                    self.fail_next = False
+                    raise KeyboardInterrupt("H2D interrupted")
+                return super().copy_(src, non_blocking=non_blocking)
+
+        expected = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        param = _FlakyH2DTensor(torch.full((4,), -111.0), storage_size=0)
+        param.cpu_data = _SpyTensor(expected.clone(), device_type="cpu")
+        buf = SimpleNamespace(param_data=param, param_data_size=4, grad_data=_SpyTensor(torch.zeros(4), storage_size=0))
+        chunk = _FakeDDPChunk([buf])
+
+        with pytest.raises(KeyboardInterrupt, match="H2D interrupted"):
+            mu.load_megatron_model_to_gpu([chunk], load_grad=False, load_frozen_params=False)
+
+        assert param.storage().size() == 4
+        assert param._h2d_copy_failed is True
+
+        mu.load_megatron_model_to_gpu([chunk], load_grad=False, load_frozen_params=False)
+        assert param._h2d_copy_failed is False
+        assert torch.equal(param._tensor, expected)
+
+        orphan = _SpyTensor(torch.full((4,), -999.0), storage_size=4)
+        orphan._h2d_copy_failed = True
+        orphan_buf = SimpleNamespace(
+            param_data=orphan, param_data_size=4, grad_data=_SpyTensor(torch.zeros(4), storage_size=0)
+        )
+        with pytest.raises(RuntimeError, match="without an existing cpu_data backup"):
+            mu.offload_megatron_model_to_cpu([_FakeDDPChunk([orphan_buf])], discard_only=False)
+
+
+def test_load_megatron_model_to_gpu_pre_mutation_resize_failure_clears_marker(monkeypatch):
+    """If resize_(param_data_size) raises before mutating storage, storage stays 0,
+    _h2d_copy_failed is cleared to False, copy_ never runs, and cpu_data stays intact."""
+    with _import_megatron_utils() as mu:
+        fake_dev = _FakeStreamDevice()
+        monkeypatch.setattr(mu, "get_torch_device", lambda: fake_dev)
+
+        ddp_cls = mu.DDP
+
+        class _FakeDDPChunk(ddp_cls):
+            def __init__(self, buffers):
+                self.buffers = buffers
+                self.expert_parallel_buffers = []
+                self.module = SimpleNamespace(parameters=lambda: [])
+
+        class _PreMutationFailResizeStorage(_FakeStorage):
+            def resize_(self, new_size: int) -> None:
+                if new_size > 0:
+                    raise RuntimeError("OOM before resize mutation")
+                super().resize_(new_size)
+
+        expected = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        param_data = _SpyTensor(torch.full((4,), -999.0), storage_size=0)
+        param_data._storage = _PreMutationFailResizeStorage(0)
+        param_data.cpu_data = _SpyTensor(expected.clone(), device_type="cpu")
+        buf = SimpleNamespace(
+            param_data=param_data, param_data_size=4, grad_data=_SpyTensor(torch.zeros(4), storage_size=0)
+        )
+        chunk = _FakeDDPChunk([buf])
+
+        with pytest.raises(RuntimeError, match="OOM before resize mutation"):
+            mu.load_megatron_model_to_gpu([chunk], load_grad=False, load_frozen_params=False)
+
+        assert param_data.storage().size() == 0
+        assert param_data.storage().resize_calls == []
+        assert param_data.copy_calls == []
+        assert getattr(param_data, "_h2d_copy_failed", False) is False
+        assert torch.equal(param_data.cpu_data._tensor, expected)
+
+
+@pytest.mark.parametrize("cleanup_resize_fails", [False, True])
+def test_load_megatron_model_to_gpu_post_allocation_interrupt_protects_cpu_data(monkeypatch, cleanup_resize_fails):
+    """A KeyboardInterrupt after resize_(param_data_size) mutates storage and before copy_ runs
+    must preserve the primary interrupt, block sync_megatron_model_cpu_backup and non-discard
+    offload from overwriting cpu_data, and clear _h2d_copy_failed once resize_(0) succeeds."""
+    with _import_megatron_utils() as mu:
+        fake_dev = _FakeStreamDevice()
+        monkeypatch.setattr(mu, "get_torch_device", lambda: fake_dev)
+
+        ddp_cls = mu.DDP
+
+        class _FakeDDPChunk(ddp_cls):
+            def __init__(self, buffers):
+                self.buffers = buffers
+                self.expert_parallel_buffers = []
+                self.module = SimpleNamespace(parameters=lambda: [])
+
+            def modules(self):
+                return []
+
+        class _PostAllocInterruptStorage(_FakeStorage):
+            def __init__(self, size: int, tensor: torch.Tensor):
+                super().__init__(size)
+                self._tensor = tensor
+                self.zero_resize_attempts = 0
+
+            def resize_(self, new_size: int) -> None:
+                if new_size > 0:
+                    super().resize_(new_size)
+                    self._tensor.fill_(-999.0)
+                    raise KeyboardInterrupt("interrupted immediately after resize")
+                self.zero_resize_attempts += 1
+                if cleanup_resize_fails and self.zero_resize_attempts == 1:
+                    raise RuntimeError("secondary reset failure")
+                super().resize_(new_size)
+
+        expected = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        raw_tensor = torch.full((4,), -111.0)
+        param_data = _SpyTensor(raw_tensor, storage_size=0)
+        param_data._storage = _PostAllocInterruptStorage(0, raw_tensor)
+        param_data.cpu_data = _SpyTensor(expected.clone(), device_type="cpu")
+        buf = SimpleNamespace(
+            param_data=param_data, param_data_size=4, grad_data=_SpyTensor(torch.zeros(4), storage_size=0)
+        )
+        chunk = _FakeDDPChunk([buf])
+
+        with pytest.raises(KeyboardInterrupt, match="interrupted immediately after resize"):
+            mu.load_megatron_model_to_gpu([chunk], load_grad=False, load_frozen_params=False)
+
+        assert param_data.copy_calls == []
+        if cleanup_resize_fails:
+            assert param_data.storage().size() == 4
+            assert param_data._h2d_copy_failed is True
+            with pytest.raises(RuntimeError, match="previous H2D copy failed"):
+                mu.sync_megatron_model_cpu_backup([chunk], non_blocking=False)
+            assert torch.equal(param_data.cpu_data._tensor, expected)
+            mu.offload_megatron_model_to_cpu([chunk], discard_only=False)
+            assert param_data.storage().zero_resize_attempts == 2
+        assert param_data.storage().size() == 0
+        assert getattr(param_data, "_h2d_copy_failed", False) is False
+        assert param_data.cpu_data.copy_calls == []
+        assert torch.equal(param_data.cpu_data._tensor, expected)
+
+
+@pytest.mark.parametrize("cleanup_resize_fails", [False, True])
+def test_load_megatron_model_to_gpu_settrace_interrupt_after_resize_preserves_cpu_data(
+    monkeypatch, cleanup_resize_fails
+):
+    """Exact sys.settrace line interrupt on the copy_ line immediately after a normal resize_
+    must block backup sync and non-discard rollback from overwriting valid cpu_data."""
+    import inspect
+
+    with _import_megatron_utils() as mu:
+        fake_dev = _FakeStreamDevice()
+        monkeypatch.setattr(mu, "get_torch_device", lambda: fake_dev)
+
+        ddp_cls = mu.DDP
+
+        class _FakeDDPChunk(ddp_cls):
+            def __init__(self, buffers):
+                self.buffers = buffers
+                self.expert_parallel_buffers = []
+                self.module = SimpleNamespace(parameters=lambda: [])
+
+            def modules(self):
+                return []
+
+        class _FailFirstZeroStorage(_FakeStorage):
+            def __init__(self, size: int):
+                super().__init__(size)
+                self.zero_resize_attempts = 0
+
+            def resize_(self, new_size: int) -> None:
+                if new_size == 0:
+                    self.zero_resize_attempts += 1
+                    if cleanup_resize_fails and self.zero_resize_attempts == 1:
+                        raise RuntimeError("secondary reset failure")
+                super().resize_(new_size)
+
+        expected = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        param_data = _SpyTensor(torch.full((4,), -999.0), storage_size=0)
+        param_data._storage = _FailFirstZeroStorage(0)
+        param_data.cpu_data = _SpyTensor(expected.clone(), device_type="cpu")
+        buf = SimpleNamespace(
+            param_data=param_data, param_data_size=4, grad_data=_SpyTensor(torch.zeros(4), storage_size=0)
+        )
+        chunk = _FakeDDPChunk([buf])
+
+        raw_loader = inspect.unwrap(mu.load_megatron_model_to_gpu)
+        loader_code = raw_loader.__code__
+        lines, start_line = inspect.getsourcelines(raw_loader)
+        copy_line = next(start_line + idx for idx, line in enumerate(lines) if "buffer.param_data.copy_(" in line)
+        triggered = False
+
+        def _trace(frame, event, arg):
+            nonlocal triggered
+            if not triggered and frame.f_code is loader_code and event == "line" and frame.f_lineno == copy_line:
+                triggered = True
+                raise KeyboardInterrupt("trace interrupt immediately after resize")
+            return _trace
+
+        old_trace = sys.gettrace()
+        sys.settrace(_trace)
+        try:
+            with pytest.raises(KeyboardInterrupt, match="trace interrupt immediately after resize"):
+                mu.load_megatron_model_to_gpu([chunk], load_grad=False, load_frozen_params=False)
+        finally:
+            sys.settrace(old_trace)
+
+        assert triggered is True
+        assert param_data.copy_calls == []
+        if cleanup_resize_fails:
+            assert param_data.storage().size() == 4
+            assert param_data._h2d_copy_failed is True
+            with pytest.raises(RuntimeError, match="previous H2D copy failed"):
+                mu.sync_megatron_model_cpu_backup([chunk], non_blocking=False)
+            assert torch.equal(param_data.cpu_data._tensor, expected)
+            mu.offload_megatron_model_to_cpu([chunk], discard_only=False)
+            assert param_data.storage().zero_resize_attempts == 2
+        assert param_data.storage().size() == 0
+        assert getattr(param_data, "_h2d_copy_failed", False) is False
+        assert param_data.cpu_data.copy_calls == []
+        assert torch.equal(param_data.cpu_data._tensor, expected)
+
+
 # ---------------------------------------------------------------------------
 # 3. require_offloaded=False, offload_param=False, and async sync_megatron_model_cpu_backup
 # ---------------------------------------------------------------------------
@@ -594,6 +1073,9 @@ def _load_megatron_transformer_impl_or_stub():
         "load_checkpoint",
         "save_checkpoint",
         "restore_model_from_cpu",
+        "train_mode",
+        "eval_mode",
+        "optimizer_zero_grad",
     }
     selected = [n for n in cls_node.body if isinstance(n, ast.FunctionDef) and n.name in method_names]
     mini_cls = ast.ClassDef(
@@ -603,20 +1085,24 @@ def _load_megatron_transformer_impl_or_stub():
         body=selected,
         decorator_list=[],
     )
+    eval_ctx_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "EngineEvalModeCtx")
+    train_ctx_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "EngineTrainModeCtx")
     future_ann = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations", asname=None)], level=0)
-    mini_mod = ast.Module(body=[future_ann, mini_cls], type_ignores=[])
+    mini_mod = ast.Module(body=[future_ann, mini_cls, eval_ctx_node, train_ctx_node], type_ignores=[])
     ast.fix_missing_locations(mini_mod)
     return mini_mod, str(src_path)
 
 
-def _instantiate_megatron_engine(monkeypatch, fake_dev, **overrides):
-    from verl.workers.engine.base import BaseEngine
+def _instantiate_megatron_engine_and_ctxs(monkeypatch, fake_dev, **overrides):
+    from verl.workers.engine.base import BaseEngine, BaseEngineCtx
 
     mti_or_ast, filename = _load_megatron_transformer_impl_or_stub()
+    logger_mock = overrides.get("logger", MagicMock())
     defaults = {
         "BaseEngine": BaseEngine,
+        "BaseEngineCtx": BaseEngineCtx,
         "torch": torch,
-        "logger": MagicMock(),
+        "logger": logger_mock,
         "get_device_name": lambda: "npu",
         "get_torch_device": lambda: fake_dev,
         "get_megatron_module_device": lambda module: "npu",
@@ -635,12 +1121,116 @@ def _instantiate_megatron_engine(monkeypatch, fake_dev, **overrides):
         engine_cls = defaults["MegatronEngine"]
         engine_cls.is_param_offload_enabled = property(lambda self: self._is_offload_param)
         engine_cls.is_optimizer_offload_enabled = property(lambda self: self._is_offload_optimizer)
-    else:
-        for k, v in defaults.items():
-            if k not in ("BaseEngine", "torch") and hasattr(mti_or_ast, k):
-                monkeypatch.setattr(mti_or_ast, k, v)
-        engine_cls = mti_or_ast.MegatronEngine
+        return engine_cls, defaults["EngineTrainModeCtx"], defaults["EngineEvalModeCtx"], defaults["logger"]
+    for k, v in defaults.items():
+        if k not in ("BaseEngine", "BaseEngineCtx", "torch") and hasattr(mti_or_ast, k):
+            monkeypatch.setattr(mti_or_ast, k, v)
+    return mti_or_ast.MegatronEngine, mti_or_ast.EngineTrainModeCtx, mti_or_ast.EngineEvalModeCtx, defaults["logger"]
+
+
+def _instantiate_megatron_engine(monkeypatch, fake_dev, **overrides):
+    engine_cls, _, _, _ = _instantiate_megatron_engine_and_ctxs(monkeypatch, fake_dev, **overrides)
     return engine_cls
+
+
+def test_megatron_engine_train_mode_ctx_exit_cleanup_and_error_handling(monkeypatch):
+    """Concrete EngineTrainModeCtx must always run BaseEngineCtx.__exit__ even when optimizer_zero_grad raises,
+    force CPU offload without offload_param=False on failure, reset engine.mode=None, and preserve primary errors."""
+    from verl.workers.engine import base as base_mod
+
+    monkeypatch.setattr(base_mod, "get_device_name", lambda: "npu")
+    fake_dev = _FakeStreamDevice()
+    logger_mock = MagicMock()
+    engine_cls, train_ctx_cls, _, _ = _instantiate_megatron_engine_and_ctxs(monkeypatch, fake_dev, logger=logger_mock)
+
+    def _make_engine(*, zero_grad_exc: BaseException | None = None, cpu_to_exc: BaseException | None = None):
+        eng = engine_cls.__new__(engine_cls)
+        eng.mode = None
+        eng._is_offload_param = True
+        eng._is_offload_optimizer = True
+        eng.module = [SimpleNamespace(train=MagicMock(), eval=MagicMock(), zero_grad_buffer=MagicMock())]
+        eng.optimizer = SimpleNamespace(zero_grad=MagicMock())
+        eng.to_calls = []
+
+        def _spy_to(device, model=True, optimizer=True, grad=True, **kwargs):
+            eng.to_calls.append((device, model, optimizer, grad, kwargs))
+            if cpu_to_exc is not None and device == "cpu":
+                raise cpu_to_exc
+
+        def _spy_zero_grad():
+            if zero_grad_exc is not None:
+                raise zero_grad_exc
+
+        eng.to = _spy_to
+        eng.optimizer_zero_grad = _spy_zero_grad
+        return eng
+
+    # 1. Normal body exit + optimizer_zero_grad() succeeds -> retains params via offload_param=False, resets mode.
+    eng_ok = _make_engine()
+    with train_ctx_cls(eng_ok, keep_param_on_device=True):
+        assert eng_ok.mode == "train"
+    assert eng_ok.mode is None
+    assert eng_ok.to_calls == [
+        ("npu", True, True, True, {}),
+        ("cpu", True, True, True, {"offload_param": False}),
+    ]
+
+    # 2. Normal body exit + optimizer_zero_grad() raises -> treats as exceptional exit (full offload,
+    # no offload_param=False), resets engine.mode=None, and re-raises the error (RuntimeError & KeyboardInterrupt).
+    for exc_cls in (RuntimeError, KeyboardInterrupt):
+        logger_mock.reset_mock()
+        eng_zg_fail = _make_engine(zero_grad_exc=exc_cls("zero grad failed"))
+        with pytest.raises(exc_cls, match="zero grad failed"):
+            with train_ctx_cls(eng_zg_fail, keep_param_on_device=True):
+                assert eng_zg_fail.mode == "train"
+        assert eng_zg_fail.mode is None
+        assert eng_zg_fail.to_calls == [
+            ("npu", True, True, True, {}),
+            ("cpu", True, True, True, {}),
+        ]
+
+    # 3. Body raises E + optimizer_zero_grad() raises Z -> forces full CPU offload, resets mode, logs Z, preserves E.
+    logger_mock.reset_mock()
+    eng_body_and_zg = _make_engine(zero_grad_exc=RuntimeError("zero grad secondary"))
+    with pytest.raises(ValueError, match="primary train error"):
+        with train_ctx_cls(eng_body_and_zg, keep_param_on_device=True):
+            raise ValueError("primary train error")
+    assert eng_body_and_zg.mode is None
+    assert eng_body_and_zg.to_calls == [
+        ("npu", True, True, True, {}),
+        ("cpu", True, True, True, {}),
+    ]
+    assert logger_mock.exception.call_count == 1
+
+    # 4. Body raises E + optimizer_zero_grad() raises Z + super().__exit__ (to("cpu")) raises S ->
+    # preserves primary E, logs Z and S, and still resets engine.mode=None via BaseEngineCtx's finally.
+    logger_mock.reset_mock()
+    eng_triple = _make_engine(
+        zero_grad_exc=RuntimeError("zero grad secondary"),
+        cpu_to_exc=RuntimeError("cpu offload tertiary"),
+    )
+    with pytest.raises(ValueError, match="primary train error"):
+        with train_ctx_cls(eng_triple, keep_param_on_device=True):
+            raise ValueError("primary train error")
+    assert eng_triple.mode is None
+    assert eng_triple.to_calls == [
+        ("npu", True, True, True, {}),
+        ("cpu", True, True, True, {}),
+    ]
+    assert logger_mock.exception.call_count == 2
+
+    # 5. Normal body exit + optimizer_zero_grad() raises Z + super().__exit__ raises S ->
+    # preserves Z (not masked by S), logs S, and resets engine.mode=None.
+    logger_mock.reset_mock()
+    eng_zg_and_to = _make_engine(
+        zero_grad_exc=RuntimeError("zero grad primary"),
+        cpu_to_exc=RuntimeError("cpu offload secondary"),
+    )
+    with pytest.raises(RuntimeError, match="zero grad primary"):
+        with train_ctx_cls(eng_zg_and_to, keep_param_on_device=True):
+            pass
+    assert eng_zg_and_to.mode is None
+    assert logger_mock.exception.call_count == 1
 
 
 def test_megatron_engine_state_machine_and_async_opt_stream_ordering(monkeypatch):

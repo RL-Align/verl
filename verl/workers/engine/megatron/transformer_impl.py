@@ -1572,8 +1572,24 @@ class EngineTrainModeCtx(BaseEngineCtx):
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, MegatronEngine)
         if self.zero_grad_on_exit or exc_type is not None:
-            self.engine.optimizer_zero_grad()
-        super().__exit__(exc_type, exc_value, traceback)
+            try:
+                self.engine.optimizer_zero_grad()
+            except BaseException as zero_grad_exc:
+                if exc_type is None:
+                    try:
+                        super().__exit__(type(zero_grad_exc), zero_grad_exc, zero_grad_exc.__traceback__)
+                    except BaseException:
+                        logger.exception(
+                            "Secondary error during BaseEngineCtx.__exit__ after optimizer_zero_grad failure"
+                        )
+                    raise
+                logger.exception("Secondary error in optimizer_zero_grad during exception unwind")
+                try:
+                    super().__exit__(exc_type, exc_value, traceback)
+                except BaseException:
+                    logger.exception("Secondary error during BaseEngineCtx.__exit__ during exception unwind")
+                return False
+        return super().__exit__(exc_type, exc_value, traceback)
 
 
 @EngineRegistry.register(model_type="language_model", backend="megatron")
