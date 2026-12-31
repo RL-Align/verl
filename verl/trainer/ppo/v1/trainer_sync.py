@@ -28,6 +28,8 @@ class PPOTrainerSync(PPOTrainer):
     2. Partial rollout is disabled
     """
 
+    _keep_actor_param_for_weight_sync: bool = True
+
     def on_init_end(self):
         # update weights after loading checkpoint
         self.checkpoint_manager.update_weights(self.global_steps)

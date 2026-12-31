@@ -292,6 +292,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         maybe_fix_3d_position_ids(data)
         batch_size_per_dp = data.shape[0]
         disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
+        keep_param_on_device = tu.pop(data, key="keep_param_on_device", default=False)
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
         num_mini_batch = tu.pop(data, key="num_mini_batch", default=None)
         epochs = tu.pop(data, key="epochs", default=1)
@@ -319,7 +320,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
         )
 
         with (
-            self.engine.train_mode(disable_auto_offload=disable_auto_offload),
+            self.engine.train_mode(
+                disable_auto_offload=disable_auto_offload,
+                keep_param_on_device=keep_param_on_device,
+            ),
             Timer(name="train_batch", logger=None),
         ):
             # update
@@ -440,6 +444,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         global_token_num = tu.get(data, key="global_token_num")
         compute_loss = tu.get(data, key="compute_loss", default=True)
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
+        keep_param_on_device = tu.pop(data, key="keep_param_on_device", default=False)
         no_lora_adapter = tu.pop(data, key="no_lora_adapter", default=False)
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
 
@@ -459,7 +464,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
         loss_function = self.loss_fn if compute_loss else None
 
         with (
-            self.engine.eval_mode(disable_auto_offload=disable_auto_offload),
+            self.engine.eval_mode(
+                disable_auto_offload=disable_auto_offload,
+                keep_param_on_device=keep_param_on_device,
+            ),
             Timer(name="eval_batch", logger=None) as timer,
         ):
             adapter_ctx = self.engine.disable_adapter() if no_lora_adapter else nullcontext()
@@ -873,6 +881,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         export_started = False
         offload_completed = False
         primary_failed = False
+        backup_wait_failed = False
         set_expandable_segments(False)
         try:
             get_torch_device().empty_cache()
@@ -892,15 +901,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             else:
                 # vLLM: level-1 sleep still unmaps weights → must resume.
                 resume_weights = self.config.rollout.free_cache_engine
-            can_discard_on_offload = (
-                (not self.peft_merge)
-                and self.actor.engine.is_param_offload_enabled
-                and bool(getattr(self.actor.engine, "can_discard_param_offload", lambda: False)())
-            )
-            # Overlap rollout weights wake_up with trainer H2D param reload only when
-            # param offload is disabled or the engine exposes is_param_offloaded() so
-            # failure rollback knows pre-entry residency. Engines without a residency
-            # probe run resume sequentially before export to preserve pre-entry state.
+            dirty_cpu_backup = bool(getattr(self.actor.engine, "is_param_cpu_backup_dirty", lambda: False)())
+            # Overlap rollout weights wake_up with trainer H2D reload or async D2H backup
+            # only when param offload is disabled or the engine exposes is_param_offloaded().
+            # Engines without a residency probe run resume sequentially before export to
+            # preserve pre-entry residency on failure.
             overlap_resume = not self.actor.engine.is_param_offload_enabled or has_residency_probe
             if resume_weights:
                 if overlap_resume:
@@ -910,6 +915,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     await self.rollout.resume(tags=["weights"])
 
             # 2. determine if we need a base weight sync (adapter path only)
+            if dirty_cpu_backup and self.actor.engine.is_param_offload_enabled:
+                self.actor.engine.sync_param_to_cpu_backup(non_blocking=True)
             export_started = True
             per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
                 layered_summon=self.layered_summon, base_sync_done=True
@@ -942,15 +949,31 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
             log_gpu_memory_usage("After update_weights", logger=logger)
 
-            # 3. offload model to cpu (skip redundant D2H when cpu_data is unmodified)
+            # 3. offload model to cpu (skip redundant D2H when cpu_data is confirmed clean)
+            if hasattr(self.actor.engine, "wait_param_cpu_backup_done"):
+                try:
+                    self.actor.engine.wait_param_cpu_backup_done()
+                except BaseException:
+                    backup_wait_failed = True
+                    raise
+            can_discard_on_offload = (
+                (not self.peft_merge)
+                and self.actor.engine.is_param_offload_enabled
+                and bool(getattr(self.actor.engine, "can_discard_param_offload", lambda: False)())
+            )
             if self.actor.engine.is_param_offload_enabled:
                 if can_discard_on_offload:
                     self.actor.engine.to("cpu", model=True, optimizer=False, grad=False, discard_only=True)
                 else:
                     self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
                 offload_completed = True
-            get_torch_device().synchronize()
-            get_torch_device().empty_cache()
+            # Only skip redundant device-wide synchronize + empty_cache on the verified
+            # Megatron discard-only path (which already synchronized its backup event and
+            # freed storage via empty_cache). Preserve synchronize + empty_cache for
+            # non-Megatron engines (e.g. FSDP1 non-blocking D2H) and regular offload paths.
+            if not (self.actor.engine.is_param_offload_enabled and can_discard_on_offload):
+                get_torch_device().synchronize()
+                get_torch_device().empty_cache()
             log_gpu_memory_usage("After offload model to cpu", logger=logger)
 
             # 4. resume kv_cache
@@ -982,14 +1005,38 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                             logger.exception("Secondary error cancelling resume_weights_task during cleanup")
                     elif cleanup_exc is None:
                         cleanup_exc = exc
+            if hasattr(self.actor.engine, "wait_param_cpu_backup_done") and not backup_wait_failed:
+                try:
+                    self.actor.engine.wait_param_cpu_backup_done()
+                except BaseException as exc:
+                    backup_wait_failed = True
+                    if primary_failed:
+                        if logger is not None:
+                            logger.exception("Secondary error draining param D2H backup during cleanup")
+                    elif cleanup_exc is None:
+                        cleanup_exc = exc
             if was_offloaded_before_export and export_started and not offload_completed:
                 try:
-                    can_discard_fn = getattr(self.actor.engine, "can_discard_param_offload", None)
-                    can_discard_now = (not self.peft_merge) and callable(can_discard_fn) and bool(can_discard_fn())
-                    if can_discard_now:
-                        self.actor.engine.to("cpu", model=True, optimizer=False, grad=False, discard_only=True)
+                    has_pending_fn = getattr(self.actor.engine, "has_pending_param_cpu_backup", None)
+                    d2h_still_pending = backup_wait_failed and (not callable(has_pending_fn) or bool(has_pending_fn()))
+                    if d2h_still_pending:
+                        if logger is not None:
+                            logger.warning(
+                                "Skipping rollback param offload during update_weights cleanup because "
+                                "async D2H backup completion could not be confirmed."
+                            )
                     else:
-                        self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
+                        can_discard_fn = getattr(self.actor.engine, "can_discard_param_offload", None)
+                        can_discard_now = (
+                            (not self.peft_merge)
+                            and (not backup_wait_failed)
+                            and callable(can_discard_fn)
+                            and bool(can_discard_fn())
+                        )
+                        if can_discard_now:
+                            self.actor.engine.to("cpu", model=True, optimizer=False, grad=False, discard_only=True)
+                        else:
+                            self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
                 except BaseException as exc:
                     if primary_failed:
                         if logger is not None:

@@ -1799,9 +1799,15 @@ class PPOTrainer(ABC):
             return batch
 
         # 1. compute log probs
+        keep_actor_for_update = (
+            not self.use_reference_policy
+            and not self.use_critic
+            and self.config.trainer.critic_warmup <= self.global_steps
+        )
         batch.extra_info.update(
             {
                 "calculate_entropy": True,
+                "keep_param_on_device": keep_actor_for_update,
                 "compute_loss": False,
                 "temperature": self.config.actor_rollout_ref.rollout.temperature,
             }
@@ -2005,6 +2011,9 @@ class PPOTrainer(ABC):
             "distillation_use_topk": distillation_use_topk,
             "distillation_only": distillation_only,
             "score_centering": score_centering,
+            "keep_param_on_device": (
+                bool(getattr(self, "_keep_actor_param_for_weight_sync", False)) and self.parameter_sync_step == 1
+            ),
             "global_batch_size": ppo_mini_batch_size,
             "mini_batch_size": ppo_mini_batch_size,
             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
